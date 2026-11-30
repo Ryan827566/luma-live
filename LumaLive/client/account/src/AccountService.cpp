@@ -4,6 +4,7 @@
 #include "common/AuthTls.hpp"
 #include <atomic>
 #include <chrono>
+#include <limits>
 #include <mutex>
 
 #ifdef _WIN32
@@ -215,6 +216,9 @@ public:
         if(q.type==Type::Error)return Error(q);
         if(q.type!=Type::LoginOk||q.fields.size()!=11)return{false,"invalid login response"};
         if(q.fields[5].empty())return InvalidIdentityResponseLocked();
+        std::int64_t expires_at=0,refresh_expires_at=0;
+        if(!ParseSessionExpiry(q.fields[9],expires_at)||!ParseSessionExpiry(q.fields[10],refresh_expires_at))
+            return InvalidSessionExpiryLocked();
 
         ClearSessionLocked();
         session_.token=q.fields[0];
@@ -227,8 +231,8 @@ public:
         session_.user.email=q.fields[7];
         session_.user.display_name=q.fields[8];
         session_.user.avatar_url.clear();
-        session_.expires_at_epoch_seconds=std::stoll(q.fields[9]);
-        session_.refresh_expires_at_epoch_seconds=std::stoll(q.fields[10]);
+        session_.expires_at_epoch_seconds=expires_at;
+        session_.refresh_expires_at_epoch_seconds=refresh_expires_at;
         return{true,"login successful"};
     }
 
@@ -254,6 +258,9 @@ public:
         if(q.type==Type::Error)return Error(q);
         if(q.type!=Type::LoginOk||q.fields.size()!=11)return{false,"invalid session response"};
         if(q.fields[5].empty()||q.fields[5]!=session_.user.user_id)return InvalidIdentityResponseLocked();
+        std::int64_t expires_at=0,refresh_expires_at=0;
+        if(!ParseSessionExpiry(q.fields[9],expires_at)||!ParseSessionExpiry(q.fields[10],refresh_expires_at))
+            return InvalidSessionExpiryLocked();
         session_.token=q.fields[0];
         if(!q.fields[1].empty())session_.refresh_token=q.fields[1];
         session_.session_id=q.fields[2];
@@ -263,8 +270,8 @@ public:
         session_.user.username=q.fields[6];
         session_.user.email=q.fields[7];
         session_.user.display_name=q.fields[8];
-        session_.expires_at_epoch_seconds=std::stoll(q.fields[9]);
-        session_.refresh_expires_at_epoch_seconds=std::stoll(q.fields[10]);
+        session_.expires_at_epoch_seconds=expires_at;
+        session_.refresh_expires_at_epoch_seconds=refresh_expires_at;
         return{true,"session valid"};
     }
 
@@ -279,6 +286,9 @@ public:
         if(q.type!=Type::RefreshSessionOk||q.fields.size()!=11)
             return{false,"invalid refresh response"};
         if(q.fields[5].empty()||q.fields[5]!=session_.user.user_id)return InvalidIdentityResponseLocked();
+        std::int64_t expires_at=0,refresh_expires_at=0;
+        if(!ParseSessionExpiry(q.fields[9],expires_at)||!ParseSessionExpiry(q.fields[10],refresh_expires_at))
+            return InvalidSessionExpiryLocked();
         session_.token=q.fields[0];
         session_.refresh_token=q.fields[1];
         session_.session_id=q.fields[2];
@@ -288,8 +298,8 @@ public:
         session_.user.username=q.fields[6];
         session_.user.email=q.fields[7];
         session_.user.display_name=q.fields[8];
-        session_.expires_at_epoch_seconds=std::stoll(q.fields[9]);
-        session_.refresh_expires_at_epoch_seconds=std::stoll(q.fields[10]);
+        session_.expires_at_epoch_seconds=expires_at;
+        session_.refresh_expires_at_epoch_seconds=refresh_expires_at;
         return{true,"session refreshed"};
     }
 
@@ -431,6 +441,9 @@ public:
         if(q.type!=Type::LoginOk||q.fields.size()!=11)
             return{false,"invalid phone login response"};
         if(q.fields[5].empty())return InvalidIdentityResponseLocked();
+        std::int64_t expires_at=0,refresh_expires_at=0;
+        if(!ParseSessionExpiry(q.fields[9],expires_at)||!ParseSessionExpiry(q.fields[10],refresh_expires_at))
+            return InvalidSessionExpiryLocked();
 
         const auto phone=pending_phone_login_number_;
         ClearSessionLocked();
@@ -445,8 +458,8 @@ public:
         session_.user.display_name=q.fields[8];
         session_.user.avatar_url.clear();
         session_.user.phone=phone;
-        session_.expires_at_epoch_seconds=std::stoll(q.fields[9]);
-        session_.refresh_expires_at_epoch_seconds=std::stoll(q.fields[10]);
+        session_.expires_at_epoch_seconds=expires_at;
+        session_.refresh_expires_at_epoch_seconds=refresh_expires_at;
         pending_phone_login_={};
         return{true,"phone SMS login successful"};
     }
@@ -648,6 +661,20 @@ public:
     }
 
 private:
+    static bool ParseSessionExpiry(std::string_view text,std::int64_t& result)noexcept{
+        if(text.empty())return false;
+        constexpr auto maximum=(std::numeric_limits<std::int64_t>::max)();
+        std::int64_t value=0;
+        for(char c:text){
+            if(c<'0'||c>'9')return false;
+            const auto digit=static_cast<std::int64_t>(c-'0');
+            if(value>(maximum-digit)/10)return false;
+            value=value*10+digit;
+        }
+        result=value;
+        return true;
+    }
+
     // Validate the complete challenge before any password work, including fields
     // consumed only after the first derivation. Keep generic crypto primitives unchanged.
     static bool ValidPasswordChallenge(const Packet& packet,Type expected,std::uint32_t& iterations){
@@ -681,6 +708,11 @@ private:
     OperationResult InvalidIdentityResponseLocked(){
         DisconnectLocked();
         return{false,"invalid account identity response","invalid_response"};
+    }
+
+    OperationResult InvalidSessionExpiryLocked(){
+        DisconnectLocked();
+        return{false,"invalid session expiry response","invalid_response"};
     }
 
     void ClearSessionLocked(){

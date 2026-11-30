@@ -10,7 +10,9 @@
 #include <cstdlib>
 #include <future>
 #include <iostream>
+#include <limits>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -22,6 +24,8 @@ constexpr Socket kInvalidSocket=INVALID_SOCKET;
 void CloseSocket(Socket socket){::closesocket(socket);}
 #else
 #include <arpa/inet.h>
+#include <fcntl.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <signal.h>
@@ -149,6 +153,210 @@ bool IdentityResponseCases(){
         const bool fresh_login=operation==Type::LoginBegin||operation==Type::PhoneLogin;
         passed=IdentityResponseCase(operation,"another-opaque-user",fresh_login)&&passed;
     }
+    return passed;
+}
+
+using ExpiryClock=std::chrono::steady_clock;
+
+// These peers use real loopback TCP, not TLS. No assertion is used for an expiry
+// verdict: the old throwing parser must report every red case without a dialog.
+bool ExpiryReady(Socket socket,bool writing,ExpiryClock::time_point deadline){
+    const auto remaining=std::chrono::duration_cast<std::chrono::microseconds>(deadline-ExpiryClock::now());
+    if(remaining.count()<=0)return false;
+    timeval timeout{};timeout.tv_sec=static_cast<long>(remaining.count()/1000000);
+    timeout.tv_usec=static_cast<long>(remaining.count()%1000000);
+    fd_set ready;FD_ZERO(&ready);FD_SET(socket,&ready);
+#ifdef _WIN32
+    return ::select(0,writing?nullptr:&ready,writing?&ready:nullptr,nullptr,&timeout)>0;
+#else
+    return ::select(socket+1,writing?nullptr:&ready,writing?&ready:nullptr,nullptr,&timeout)>0;
+#endif
+}
+
+void ExpiryRequire(bool condition){
+    if(!condition)throw std::runtime_error("expiry fixture protocol failure");
+}
+
+Packet ExpiryReceive(Socket peer,ExpiryClock::time_point deadline){
+    std::string line;char c=0;
+    while(true){
+        ExpiryRequire(ExpiryReady(peer,false,deadline));
+        ExpiryRequire(::recv(peer,&c,1,0)==1);
+        if(c=='\n')break;
+        line.push_back(c);ExpiryRequire(line.size()<4096);
+    }
+    return luma::contracts::auth::wire::decode_line(line);
+}
+
+void ExpirySend(Socket peer,const Packet& packet,ExpiryClock::time_point deadline){
+    const auto bytes=luma::contracts::auth::wire::encode(packet);
+    std::size_t offset=0;
+    while(offset<bytes.size()){
+        ExpiryRequire(ExpiryReady(peer,true,deadline));
+        const auto sent=SendBytes(peer,bytes.data()+offset,static_cast<int>(bytes.size()-offset));
+        ExpiryRequire(sent>0);offset+=static_cast<std::size_t>(sent);
+    }
+}
+
+const char* ExpiryOperationName(Type operation){
+    switch(operation){
+    case Type::LoginBegin:return "LoginBegin";
+    case Type::PhoneLogin:return "PhoneLogin";
+    case Type::ValidateSession:return "ValidateSession";
+    case Type::RefreshSession:return "RefreshSession";
+    default:return "unknown";
+    }
+}
+
+std::string ExpiryHex(std::string_view value){
+    constexpr char digits[]="0123456789abcdef";
+    std::string hex;
+    for(unsigned char c:value){hex.push_back(digits[c>>4]);hex.push_back(digits[c&15]);}
+    return hex.empty()?"-":hex;
+}
+
+struct ExpiryInput {
+    const char* name;
+    std::string value;
+    bool valid;
+    std::int64_t parsed;
+};
+
+bool ExpiryResponseCase(Type operation,std::size_t field,const ExpiryInput& input){
+    constexpr std::int64_t future=4102444800LL;
+    std::uint16_t port=0;const auto listener=Listen(port);
+    const bool fresh_login=operation==Type::LoginBegin||operation==Type::PhoneLogin;
+    const std::string expected_id=fresh_login?"another-opaque-user":"fixture-user";
+    bool server_ok=false;
+    std::thread server([&]{
+        Socket peer=kInvalidSocket;
+        try{
+            // The entire synthetic peer has a deadline, including accept and EOF.
+            const auto deadline=ExpiryClock::now()+std::chrono::seconds(5);
+            ExpiryRequire(ExpiryReady(listener,false,deadline));
+            peer=::accept(listener,nullptr,nullptr);ExpiryRequire(peer!=kInvalidSocket);
+#ifdef _WIN32
+            u_long enabled=1;ExpiryRequire(::ioctlsocket(peer,FIONBIO,&enabled)==0);
+#else
+            const auto flags=::fcntl(peer,F_GETFL,0);
+            ExpiryRequire(flags>=0&&::fcntl(peer,F_SETFL,flags|O_NONBLOCK)==0);
+#endif
+            auto challenge=Challenge(Type::LoginChallenge);challenge.fields.back()="1";
+            ExpiryRequire(ExpiryReceive(peer,deadline).type==Type::LoginBegin);
+            ExpirySend(peer,challenge,deadline);
+            ExpiryRequire(ExpiryReceive(peer,deadline).type==Type::LoginProof);
+            ExpirySend(peer,LoggedIn(),deadline);
+            ExpiryRequire(ExpiryReceive(peer,deadline).type==operation);
+            if(operation==Type::LoginBegin){
+                ExpirySend(peer,challenge,deadline);
+                ExpiryRequire(ExpiryReceive(peer,deadline).type==Type::LoginProof);
+            }
+            auto reply=LoggedIn();
+            reply.fields[0]="expiry-reply-access";
+            reply.fields[1]=operation==Type::ValidateSession?"":"expiry-reply-refresh";
+            reply.fields[5]=expected_id;
+            reply.fields[9]=reply.fields[10]=std::to_string(future);
+            reply.fields[field]=input.value;
+            if(operation==Type::RefreshSession)reply.type=Type::RefreshSessionOk;
+            ExpirySend(peer,reply,deadline);
+            char next=0;
+            ExpiryRequire(ExpiryReady(peer,false,deadline));
+            ExpiryRequire(::recv(peer,&next,1,0)==0);
+            server_ok=true;
+        }catch(...){server_ok=false;}
+        if(peer!=kInvalidSocket)CloseSocket(peer);
+    });
+    auto service=luma::client::account::CreateAccountService();
+    luma::client::account::OperationResult result;
+    bool seeded=false,threw=false;
+    try{
+        seeded=service->Connect("127.0.0.1",port).success&&
+            service->Login("fixture.user","fixture password").success&&service->IsAuthenticated();
+        const auto seed=service->Session();
+        seeded=seeded&&seed.user.user_id=="fixture-user"&&seed.token=="fixture-access"&&
+            seed.refresh_token=="fixture-refresh"&&seed.expires_at_epoch_seconds>0&&
+            seed.refresh_expires_at_epoch_seconds>0;
+        if(seeded){
+            switch(operation){
+            case Type::LoginBegin:result=service->Login("fixture.user","fixture password");break;
+            case Type::PhoneLogin:result=service->LoginWithPhoneCode("fixture-challenge","123456");break;
+            case Type::ValidateSession:result=service->ValidateSession();break;
+            case Type::RefreshSession:result=service->RefreshSession();break;
+            default:ExpiryRequire(false);
+            }
+        }
+    }catch(...){threw=true;}
+    // Capture the observable result before Stop can mask partial writes or cleanup failures.
+    const auto snapshot=service->Session();
+    const auto security=service->Security();
+    const bool running=service->IsRunning(),authenticated=service->IsAuthenticated();
+    const bool user_empty=snapshot.user.user_id.empty()&&snapshot.user.username.empty()&&
+        snapshot.user.email.empty()&&snapshot.user.display_name.empty()&&
+        snapshot.user.avatar_url.empty()&&snapshot.user.phone.empty();
+    const bool all_cleared=snapshot.token.empty()&&snapshot.refresh_token.empty()&&
+        snapshot.session_id.empty()&&snapshot.device_id.empty()&&snapshot.device_name.empty()&&
+        user_empty&&snapshot.expires_at_epoch_seconds==0&&snapshot.refresh_expires_at_epoch_seconds==0&&
+        !security.email_verified&&!security.phone_verified&&!security.mfa_enabled&&
+        security.failed_login_attempts==0&&security.active_session_count==0&&
+        service->Sessions().empty()&&service->SecurityEvents().empty();
+    const auto expected_expiry=field==9?input.parsed:future;
+    const auto expected_refresh_expiry=field==10?input.parsed:future;
+    const auto now=std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    const bool expected_auth=input.valid&&expected_expiry>now;
+    const bool state_ok=input.valid
+        ? result.success&&running&&authenticated==expected_auth&&snapshot.user.user_id==expected_id&&
+            snapshot.token=="expiry-reply-access"&&
+            snapshot.refresh_token==(operation==Type::ValidateSession?"fixture-refresh":"expiry-reply-refresh")&&
+            snapshot.expires_at_epoch_seconds==expected_expiry&&
+            snapshot.refresh_expires_at_epoch_seconds==expected_refresh_expiry
+        : !result.success&&result.code=="invalid_response"&&!running&&!authenticated&&all_cleared;
+    bool stopped=false;
+    try{stopped=service->Stop().success;}catch(...){stopped=false;}
+    server.join();CloseSocket(listener);
+    const bool passed=seeded&&!threw&&state_ok&&stopped&&server_ok;
+    std::cout<<"expiry operation="<<ExpiryOperationName(operation)<<" field="<<field<<" case="<<input.name
+        <<" value_hex="<<ExpiryHex(input.value)<<" expected_success="<<input.valid
+        <<" threw="<<threw<<" success="<<result.success<<" running="<<running<<" auth="<<authenticated
+        <<" token="<<!snapshot.token.empty()<<" refresh_token="<<!snapshot.refresh_token.empty()
+        <<" id_present="<<!snapshot.user.user_id.empty()<<" id_expected="<<(snapshot.user.user_id==expected_id)
+        <<" snapshot_id="<<(snapshot.user.user_id.empty()?"-":snapshot.user.user_id)
+        <<" user_empty="<<user_empty<<" expiry="<<snapshot.expires_at_epoch_seconds
+        <<" refresh_expiry="<<snapshot.refresh_expires_at_epoch_seconds
+        <<" expected_expiry="<<(input.valid?expected_expiry:0)
+        <<" expected_refresh_expiry="<<(input.valid?expected_refresh_expiry:0)
+        <<" expected_auth="<<expected_auth<<" all_cleared="<<all_cleared
+        <<" error_code="<<(result.code.empty()?"-":result.code)
+        <<" seeded="<<seeded<<" auxiliary_caches_seeded=0 server_ok="<<server_ok
+        <<" stopped="<<stopped<<" status="<<(passed?"PASS":"FAIL")<<std::endl;
+    return passed;
+}
+
+bool ExpiryResponseCases(){
+    constexpr std::int64_t future=4102444800LL;
+    const std::vector<ExpiryInput> inputs{
+        {"empty","",false,0}, {"alpha","abc",false,0},
+        {"overflow","9223372036854775808",false,0},
+        {"trailing_junk","4102444800x",false,0}, {"leading_space"," 4102444800",false,0},
+        {"plus","+4102444800",false,0}, {"minus","-1",false,0},
+        {"trailing_space","4102444800 ",false,0}, {"non_ascii","\xEF\xBC\x91",false,0},
+        {"future","4102444800",true,future}, {"leading_zero","0004102444800",true,future},
+        {"long_leading_zero",std::string(64,'0')+"4102444800",true,future},
+        {"zero","0",true,0}, {"past","1",true,1},
+        {"int64_max","9223372036854775807",true,(std::numeric_limits<std::int64_t>::max)()}
+    };
+    bool passed=true;std::size_t cases=0,failures=0;
+    for(const auto operation:{Type::LoginBegin,Type::PhoneLogin,Type::ValidateSession,Type::RefreshSession}){
+        for(const auto field:{9u,10u}){
+            for(const auto& input:inputs){
+                const bool result=ExpiryResponseCase(operation,field,input);
+                ++cases;if(!result)++failures;
+                passed=result&&passed;
+            }
+        }
+    }
+    std::cout<<"expiry_summary cases="<<cases<<" failures="<<failures
+        <<" status="<<(passed?"PASS":"FAIL")<<std::endl;
     return passed;
 }
 
@@ -321,6 +529,13 @@ int main(int argc,char** argv) {
     WSADATA sockets{};
     assert(::WSAStartup(MAKEWORD(2,2),&sockets)==0);
 #endif
+    if(argc==2&&std::string(argv[1])=="--expiry-worker"){
+        const bool passed=ExpiryResponseCases();
+#ifdef _WIN32
+        ::WSACleanup();
+#endif
+        return passed?0:1;
+    }
     if(argc==2&&std::string(argv[1])=="--identity-worker"){
         const bool passed=IdentityResponseCases();
 #ifdef _WIN32
@@ -336,6 +551,7 @@ int main(int argc,char** argv) {
         return 0;
     }
     assert(argc==1);
+    const bool expiry_passed=ExpiryResponseCases();
     assert(IdentityResponseCases());
     ChallengeWatchdog();
     FragmentedProtocolAndRefusedConnection();
@@ -383,5 +599,5 @@ int main(int argc,char** argv) {
 #ifdef _WIN32
     ::WSACleanup();
 #endif
-    return 0;
+    return expiry_passed?0:1;
 }
