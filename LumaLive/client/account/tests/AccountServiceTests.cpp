@@ -204,6 +204,8 @@ const char* ExpiryOperationName(Type operation){
     case Type::PhoneLogin:return "PhoneLogin";
     case Type::ValidateSession:return "ValidateSession";
     case Type::RefreshSession:return "RefreshSession";
+    case Type::RequestPhoneVerification:return "RequestPhoneVerification";
+    case Type::RequestPhoneLoginCode:return "RequestPhoneLoginCode";
     default:return "unknown";
     }
 }
@@ -222,8 +224,20 @@ struct ExpiryInput {
     std::int64_t parsed;
 };
 
+bool SameSession(const luma::contracts::auth::AuthSession& a,const luma::contracts::auth::AuthSession& b){
+    return a.token==b.token&&a.refresh_token==b.refresh_token&&a.session_id==b.session_id&&
+        a.device_id==b.device_id&&a.device_name==b.device_name&&a.user.user_id==b.user.user_id&&
+        a.user.username==b.user.username&&a.user.email==b.user.email&&a.user.display_name==b.user.display_name&&
+        a.user.avatar_url==b.user.avatar_url&&a.user.phone==b.user.phone&&
+        a.expires_at_epoch_seconds==b.expires_at_epoch_seconds&&
+        a.refresh_expires_at_epoch_seconds==b.refresh_expires_at_epoch_seconds;
+}
+
 bool ExpiryResponseCase(Type operation,std::size_t field,const ExpiryInput& input){
     constexpr std::int64_t future=4102444800LL;
+    const bool phone_verification=operation==Type::RequestPhoneVerification;
+    const bool phone_request=phone_verification||operation==Type::RequestPhoneLoginCode;
+    const std::string old_phone="+15555550101",new_phone="+15555550102";
     std::uint16_t port=0;const auto listener=Listen(port);
     const bool fresh_login=operation==Type::LoginBegin||operation==Type::PhoneLogin;
     const std::string expected_id=fresh_login?"another-opaque-user":"fixture-user";
@@ -246,19 +260,38 @@ bool ExpiryResponseCase(Type operation,std::size_t field,const ExpiryInput& inpu
             ExpirySend(peer,challenge,deadline);
             ExpiryRequire(ExpiryReceive(peer,deadline).type==Type::LoginProof);
             ExpirySend(peer,LoggedIn(),deadline);
-            ExpiryRequire(ExpiryReceive(peer,deadline).type==operation);
-            if(operation==Type::LoginBegin){
-                ExpirySend(peer,challenge,deadline);
-                ExpiryRequire(ExpiryReceive(peer,deadline).type==Type::LoginProof);
+            const auto request=ExpiryReceive(peer,deadline);
+            ExpiryRequire(request.type==operation);
+            if(phone_request){
+                const auto issued=phone_verification?Type::PhoneVerificationIssued:Type::PhoneLoginCodeIssued;
+                ExpiryRequire(!request.fields.empty()&&request.fields.back()==old_phone);
+                ExpirySend(peer,{issued,{"old-phone-challenge","123456",std::to_string(future)}},deadline);
+                const auto next=ExpiryReceive(peer,deadline);
+                ExpiryRequire(next.type==operation&&!next.fields.empty()&&next.fields.back()==new_phone);
+                ExpirySend(peer,{issued,{"new-phone-challenge","654321",input.value}},deadline);
+                if(input.valid){
+                    // This synthetic acceptance tests client flow, not server expiry policy.
+                    const auto followup=ExpiryReceive(peer,deadline);
+                    const auto offset=phone_verification?1u:0u;
+                    ExpiryRequire(followup.type==(phone_verification?Type::VerifyPhone:Type::PhoneLogin)&&
+                        followup.fields.size()>offset+1&&followup.fields[offset]=="new-phone-challenge"&&
+                        followup.fields[offset+1]=="654321");
+                    ExpirySend(peer,phone_verification?Packet{Type::PhoneVerified,{new_phone}}:LoggedIn(),deadline);
+                }
+            }else{
+                if(operation==Type::LoginBegin){
+                    ExpirySend(peer,challenge,deadline);
+                    ExpiryRequire(ExpiryReceive(peer,deadline).type==Type::LoginProof);
+                }
+                auto reply=LoggedIn();
+                reply.fields[0]="expiry-reply-access";
+                reply.fields[1]=operation==Type::ValidateSession?"":"expiry-reply-refresh";
+                reply.fields[5]=expected_id;
+                reply.fields[9]=reply.fields[10]=std::to_string(future);
+                reply.fields[field]=input.value;
+                if(operation==Type::RefreshSession)reply.type=Type::RefreshSessionOk;
+                ExpirySend(peer,reply,deadline);
             }
-            auto reply=LoggedIn();
-            reply.fields[0]="expiry-reply-access";
-            reply.fields[1]=operation==Type::ValidateSession?"":"expiry-reply-refresh";
-            reply.fields[5]=expected_id;
-            reply.fields[9]=reply.fields[10]=std::to_string(future);
-            reply.fields[field]=input.value;
-            if(operation==Type::RefreshSession)reply.type=Type::RefreshSessionOk;
-            ExpirySend(peer,reply,deadline);
             char next=0;
             ExpiryRequire(ExpiryReady(peer,false,deadline));
             ExpiryRequire(::recv(peer,&next,1,0)==0);
@@ -268,20 +301,28 @@ bool ExpiryResponseCase(Type operation,std::size_t field,const ExpiryInput& inpu
     });
     auto service=luma::client::account::CreateAccountService();
     luma::client::account::OperationResult result;
-    bool seeded=false,threw=false;
+    bool seeded=false,threw=false,challenge_seeded=false;
+    luma::contracts::auth::AuthSession seed;
     try{
         seeded=service->Connect("127.0.0.1",port).success&&
             service->Login("fixture.user","fixture password").success&&service->IsAuthenticated();
-        const auto seed=service->Session();
+        seed=service->Session();
         seeded=seeded&&seed.user.user_id=="fixture-user"&&seed.token=="fixture-access"&&
             seed.refresh_token=="fixture-refresh"&&seed.expires_at_epoch_seconds>0&&
             seed.refresh_expires_at_epoch_seconds>0;
+        if(seeded&&phone_request){
+            challenge_seeded=(phone_verification?service->RequestPhoneVerification(old_phone):
+                service->RequestPhoneLoginCode(old_phone)).success;
+            seeded=challenge_seeded&&SameSession(seed,service->Session());
+        }
         if(seeded){
             switch(operation){
             case Type::LoginBegin:result=service->Login("fixture.user","fixture password");break;
             case Type::PhoneLogin:result=service->LoginWithPhoneCode("fixture-challenge","123456");break;
             case Type::ValidateSession:result=service->ValidateSession();break;
             case Type::RefreshSession:result=service->RefreshSession();break;
+            case Type::RequestPhoneVerification:result=service->RequestPhoneVerification(new_phone);break;
+            case Type::RequestPhoneLoginCode:result=service->RequestPhoneLoginCode(new_phone);break;
             default:ExpiryRequire(false);
             }
         }
@@ -299,23 +340,37 @@ bool ExpiryResponseCase(Type operation,std::size_t field,const ExpiryInput& inpu
         !security.email_verified&&!security.phone_verified&&!security.mfa_enabled&&
         security.failed_login_attempts==0&&security.active_session_count==0&&
         service->Sessions().empty()&&service->SecurityEvents().empty();
-    const auto expected_expiry=field==9?input.parsed:future;
-    const auto expected_refresh_expiry=field==10?input.parsed:future;
+    const auto expected_expiry=phone_request?seed.expires_at_epoch_seconds:(field==9?input.parsed:future);
+    const auto expected_refresh_expiry=phone_request?seed.refresh_expires_at_epoch_seconds:(field==10?input.parsed:future);
     const auto now=std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
     const bool expected_auth=input.valid&&expected_expiry>now;
+    const bool session_unchanged=SameSession(seed,snapshot);
     const bool state_ok=input.valid
         ? result.success&&running&&authenticated==expected_auth&&snapshot.user.user_id==expected_id&&
-            snapshot.token=="expiry-reply-access"&&
-            snapshot.refresh_token==(operation==Type::ValidateSession?"fixture-refresh":"expiry-reply-refresh")&&
+            (phone_request?session_unchanged:(snapshot.token=="expiry-reply-access"&&
+            snapshot.refresh_token==(operation==Type::ValidateSession?"fixture-refresh":"expiry-reply-refresh")))&&
             snapshot.expires_at_epoch_seconds==expected_expiry&&
             snapshot.refresh_expires_at_epoch_seconds==expected_refresh_expiry
         : !result.success&&result.code=="invalid_response"&&!running&&!authenticated&&all_cleared;
+    // Follow-up behavior observes the public phone result, not private pending fields.
+    bool followup_success=false,phone_matches=false,followup_threw=false;
+    if(phone_request&&input.valid&&result.success&&!threw){
+        try{
+            followup_success=(phone_verification?service->VerifyPhone("new-phone-challenge","654321"):
+                service->LoginWithPhoneCode("new-phone-challenge","654321")).success;
+            phone_matches=service->Session().user.phone==new_phone;
+            followup_success=followup_success&&service->IsRunning()&&service->IsAuthenticated()&&
+                (!phone_verification||service->Security().phone_verified);
+        }catch(...){followup_threw=true;}
+    }
     bool stopped=false;
     try{stopped=service->Stop().success;}catch(...){stopped=false;}
     server.join();CloseSocket(listener);
-    const bool passed=seeded&&!threw&&state_ok&&stopped&&server_ok;
-    std::cout<<"expiry operation="<<ExpiryOperationName(operation)<<" field="<<field<<" case="<<input.name
+    const bool passed=seeded&&!threw&&state_ok&&stopped&&server_ok&&!followup_threw&&
+        (!phone_request||!input.valid||(followup_success&&phone_matches));
+    std::cout<<(phone_request?"phone_expiry":"expiry")<<" operation="<<ExpiryOperationName(operation)
+        <<" field="<<field<<" case="<<input.name
         <<" value_hex="<<ExpiryHex(input.value)<<" expected_success="<<input.valid
         <<" threw="<<threw<<" success="<<result.success<<" running="<<running<<" auth="<<authenticated
         <<" token="<<!snapshot.token.empty()<<" refresh_token="<<!snapshot.refresh_token.empty()
@@ -327,14 +382,18 @@ bool ExpiryResponseCase(Type operation,std::size_t field,const ExpiryInput& inpu
         <<" expected_refresh_expiry="<<(input.valid?expected_refresh_expiry:0)
         <<" expected_auth="<<expected_auth<<" all_cleared="<<all_cleared
         <<" error_code="<<(result.code.empty()?"-":result.code)
-        <<" seeded="<<seeded<<" auxiliary_caches_seeded=0 server_ok="<<server_ok
-        <<" stopped="<<stopped<<" status="<<(passed?"PASS":"FAIL")<<std::endl;
+        <<" seeded="<<seeded<<" auxiliary_caches_seeded=0 server_ok="<<server_ok;
+    if(phone_request)std::cout<<" challenge_seeded="<<challenge_seeded<<" session_unchanged="<<session_unchanged
+        <<" seed_expiry="<<seed.expires_at_epoch_seconds<<" seed_refresh_expiry="<<seed.refresh_expires_at_epoch_seconds
+        <<" followup_success="<<followup_success<<" followup_threw="<<followup_threw
+        <<" phone_matches="<<phone_matches<<" pending_observable=0";
+    std::cout<<" stopped="<<stopped<<" status="<<(passed?"PASS":"FAIL")<<std::endl;
     return passed;
 }
 
-bool ExpiryResponseCases(){
+const std::vector<ExpiryInput>& ExpiryInputs(){
     constexpr std::int64_t future=4102444800LL;
-    const std::vector<ExpiryInput> inputs{
+    static const std::vector<ExpiryInput> inputs{
         {"empty","",false,0}, {"alpha","abc",false,0},
         {"overflow","9223372036854775808",false,0},
         {"trailing_junk","4102444800x",false,0}, {"leading_space"," 4102444800",false,0},
@@ -345,10 +404,14 @@ bool ExpiryResponseCases(){
         {"zero","0",true,0}, {"past","1",true,1},
         {"int64_max","9223372036854775807",true,(std::numeric_limits<std::int64_t>::max)()}
     };
+    return inputs;
+}
+
+bool ExpiryResponseCases(){
     bool passed=true;std::size_t cases=0,failures=0;
     for(const auto operation:{Type::LoginBegin,Type::PhoneLogin,Type::ValidateSession,Type::RefreshSession}){
         for(const auto field:{9u,10u}){
-            for(const auto& input:inputs){
+            for(const auto& input:ExpiryInputs()){
                 const bool result=ExpiryResponseCase(operation,field,input);
                 ++cases;if(!result)++failures;
                 passed=result&&passed;
@@ -358,6 +421,19 @@ bool ExpiryResponseCases(){
     std::cout<<"expiry_summary cases="<<cases<<" failures="<<failures
         <<" status="<<(passed?"PASS":"FAIL")<<std::endl;
     return passed;
+}
+
+bool PhoneExpiryResponseCases(){
+    std::size_t cases=0,failures=0;
+    for(const auto operation:{Type::RequestPhoneVerification,Type::RequestPhoneLoginCode}){
+        for(const auto& input:ExpiryInputs()){
+            if(!ExpiryResponseCase(operation,2,input))++failures;
+            ++cases;
+        }
+    }
+    std::cout<<"phone_expiry_summary cases="<<cases<<" failures="<<failures
+        <<" status="<<(failures==0?"PASS":"FAIL")<<std::endl;
+    return failures==0;
 }
 
 void RejectChallenge(Type operation,const Packet& malformed){
@@ -536,6 +612,13 @@ int main(int argc,char** argv) {
 #endif
         return passed?0:1;
     }
+    if(argc==2&&std::string(argv[1])=="--phone-expiry-worker"){
+        const bool passed=PhoneExpiryResponseCases();
+#ifdef _WIN32
+        ::WSACleanup();
+#endif
+        return passed?0:1;
+    }
     if(argc==2&&std::string(argv[1])=="--identity-worker"){
         const bool passed=IdentityResponseCases();
 #ifdef _WIN32
@@ -552,6 +635,7 @@ int main(int argc,char** argv) {
     }
     assert(argc==1);
     const bool expiry_passed=ExpiryResponseCases();
+    const bool phone_expiry_passed=PhoneExpiryResponseCases();
     assert(IdentityResponseCases());
     ChallengeWatchdog();
     FragmentedProtocolAndRefusedConnection();
@@ -599,5 +683,5 @@ int main(int argc,char** argv) {
 #ifdef _WIN32
     ::WSACleanup();
 #endif
-    return expiry_passed?0:1;
+    return expiry_passed&&phone_expiry_passed?0:1;
 }

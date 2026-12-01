@@ -385,7 +385,9 @@ public:
         if(q.type==Type::Error)return Error(q);
         if(q.type!=Type::PhoneVerificationIssued||q.fields.size()!=3)
             return{false,"invalid phone verification response"};
-        pending_phone_verification_=PendingPhoneChallenge{q.fields[0],std::stoll(q.fields[2])};
+        std::int64_t expires_at=0;
+        if(!ParseSessionExpiry(q.fields[2],expires_at))return InvalidPhoneChallengeExpiryLocked();
+        pending_phone_verification_=PendingPhoneChallenge{q.fields[0],expires_at};
         return{true,"SMS verification code="+q.fields[1]+" challenge="+q.fields[0]+" expires="+q.fields[2]};
     }
 
@@ -413,7 +415,9 @@ public:
         if(q.type==Type::Error)return Error(q);
         if(q.type!=Type::PhoneLoginCodeIssued||q.fields.size()!=3)
             return{false,"invalid SMS login response"};
-        pending_phone_login_=PendingPhoneChallenge{q.fields[0],std::stoll(q.fields[2])};
+        std::int64_t expires_at=0;
+        if(!ParseSessionExpiry(q.fields[2],expires_at))return InvalidPhoneChallengeExpiryLocked();
+        pending_phone_login_=PendingPhoneChallenge{q.fields[0],expires_at};
         pending_phone_login_number_=phone;
         return{true,"SMS login code="+q.fields[1]+" challenge="+q.fields[0]+" expires="+q.fields[2]};
     }
@@ -713,6 +717,11 @@ private:
     OperationResult InvalidSessionExpiryLocked(){
         DisconnectLocked();
         return{false,"invalid session expiry response","invalid_response"};
+    }
+
+    OperationResult InvalidPhoneChallengeExpiryLocked(){
+        DisconnectLocked();
+        return{false,"invalid phone challenge expiry response","invalid_response"};
     }
 
     void ClearSessionLocked(){
