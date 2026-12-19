@@ -18,7 +18,7 @@ import uuid
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_WORK = ROOT / 'output/codex-work/user-lookup-ui'
 SW_HIDE, SW_SHOWNOACTIVATE = 0, 4
-HWND_BOTTOM, SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE = 1, 1, 2, 16
+HWND_BOTTOM, SWP_NOSIZE, SWP_NOMOVE, SWP_NOZORDER, SWP_NOACTIVATE = 1, 1, 2, 4, 16
 CLIENT_PID = None
 # Reuse the same observed control IDs and Win32 messaging approach as test_account_ui.py.
 # That script executes at import time, so its UI helpers are reproduced narrowly here.
@@ -34,6 +34,8 @@ u.SendMessageTimeoutW.restype = c.c_ssize_t
 u.IsWindowEnabled.argtypes = [w.HWND]; u.IsWindowEnabled.restype = w.BOOL
 u.IsWindowVisible.argtypes = [w.HWND]; u.IsWindowVisible.restype = w.BOOL
 u.ShowWindow.argtypes = [w.HWND, c.c_int]
+u.GetWindowRect.argtypes = [w.HWND, c.POINTER(w.RECT)]
+u.GetWindowRect.restype = w.BOOL
 u.SetWindowPos.argtypes = [w.HWND, w.HWND, c.c_int, c.c_int, c.c_int, c.c_int, w.UINT]
 u.SetWindowPos.restype = w.BOOL
 u.PostMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
@@ -131,15 +133,16 @@ def main():
     assert k.IsProcessInJob(k.GetCurrentProcess(), None, c.byref(member)) and member.value, 'Root owned Job wrapper required'
     profile = WORK / ('ui-private-' + uuid.uuid4().hex)
     profile.mkdir(exist_ok=False)
-    for name in ('Local', 'Roaming', 'Cache'):
+    for name in ('Local', 'Roaming', 'Cache', 'Temp'):
         (profile / name).mkdir()
     env = {key: value for key, value in os.environ.items() if not key.upper().startswith('LUMALIVE_')}
     env.update(PYTHONDONTWRITEBYTECODE='1', LOCALAPPDATA=str(profile / 'Local'), APPDATA=str(profile / 'Roaming'),
-               TEMP=str(ROOT / 'output/codex-temp'), TMP=str(ROOT / 'output/codex-temp'),
+               TEMP=str(profile / 'Temp'), TMP=str(profile / 'Temp'),
                XDG_CACHE_HOME=str(profile / 'Cache'), LUMALIVE_AUTH_BIND_ADDRESS='127.0.0.1',
                LUMALIVE_AUTH_ENV='test', LUMALIVE_AUTH_TLS_CA_FILE='', LUMALIVE_AUTH_TLS_CERT_FILE='',
                LUMALIVE_AUTH_TLS_KEY_FILE='', LUMALIVE_UI_LANGUAGE='en-US')
-    inputs = [binary, fixture, Path(__file__).resolve(), ROOT / 'LumaLive/client/ui/studio-preview/src/AccountPanel.cpp']
+    src = ROOT / 'LumaLive/client/ui/studio-preview/src'
+    inputs = [binary, fixture, Path(__file__).resolve(), src / 'AccountPanel.cpp', src / 'StudioPreview.cpp']
     hashes = lambda: {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs}
     record = {'status': 'running', 'started_utc': datetime.now(timezone.utc).isoformat(), 'checks': [], 'report_path': str(REPORT),
               'scope': 'Actual Win32 client with real isolated in-memory AuthService fixture; no production service, TLS or external delivery',
@@ -202,6 +205,41 @@ def main():
             wait(lambda: u.IsWindowEnabled(control(2160)) and expected in text(control(2163)))
         def clear():
             assert target_id not in text(control(2164)) and 'Lookup Target Public' not in text(control(2164)), 'Old target leaked in detail'
+        def window_size():
+            rect = w.RECT()
+            assert owned(window) and u.GetWindowRect(window, c.byref(rect)), 'Cannot measure owned workspace'
+            return rect.right - rect.left, rect.bottom - rect.top
+        def resize_lookup(case, query, notice):
+            stage(case)
+            original = window_size()
+            before = tuple(text(control(i)) for i in (2120, 2163, 2164))
+            assert before[0] == query and notice in before[1] and before[2], 'Lookup state missing before resize'
+            samples = record.setdefault('resizes', {})[case] = []
+            def resize(phase, size):
+                assert owned(window) and u.SetWindowPos(window, None, 0, 0, *size,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE), 'Owned workspace resize failed'
+                actual = window_size()
+                # Keep the synthetic account data in memory. Only persist sizes and comparisons.
+                sample = {'phase': phase, 'size': actual,
+                          'visible': all(u.IsWindowVisible(control(i)) for i in (2120, 2163, 2164)),
+                          'input_preserved': text(control(2120)) == before[0],
+                          'notice_preserved': text(control(2163)) == before[1],
+                          'detail_preserved': text(control(2164)) == before[2]}
+                samples.append(sample)
+                save()
+                return actual
+            width, height = original
+            try:
+                small = resize('smaller', (width - 96, height - 48))
+                large = resize('larger', (width + 96, height + 48))
+            finally:
+                restored = resize('restored', original)
+            # Windows may clamp the height to the monitor's work area.
+            assert small[0] < original[0] < large[0] and restored == original, 'Workspace resize or restore not exercised'
+            for sample in samples:
+                for key in ('input_preserved', 'notice_preserved', 'detail_preserved', 'visible'):
+                    assert sample[key], f"Lookup resize failed at {sample['phase']} ({key})"
+            passed(case)
         stage('waiting_account_controls')
         wait(lambda: all(control(ident) for ident in (2100, 2120, 2121, 2160, 2161, 2163, 2164, 2165)))
         wait(lambda: u.IsWindowEnabled(control(2160)) and text(control(2160)) == 'Sign in')
@@ -239,10 +277,12 @@ def main():
             for private in ('actor.lookup@example.invalid', 'target.lookup@example.invalid', 'Lookup Actor Private', actor_id):
                 assert private not in detail, 'Search result exposed unrelated private profile'
         stage('looking_up_public_result'); lookup(); passed('lookup_public_result_only')
+        resize_lookup('resize_preserves_public_result', target_id, 'User found')
         stage('editing_target')
         put(control(2120), 'missing-user-lookup-id'); clear(); passed('edit_clears_previous')
         stage('querying_missing_target')
         click(2160); done('User not found'); clear(); passed('missing_clears_previous')
+        resize_lookup('resize_preserves_missing_notice', 'missing-user-lookup-id', 'User not found')
         stage('querying_invalid_target')
         lookup(); put(control(2120), ' ' + target_id); click(2160); done('visible ASCII'); clear()
         passed('invalid_id_clears_previous')
