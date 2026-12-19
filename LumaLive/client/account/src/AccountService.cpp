@@ -303,6 +303,24 @@ public:
         return{true,"session refreshed"};
     }
 
+    UserLookupResult FindUserById(std::string user_id)override{
+        std::lock_guard lock(mutex_);
+        if(!AuthenticatedLocked())return{{false,"not authenticated","invalid_session"},{}};
+        if(!contracts::auth::wire::valid_lookup_user_id(user_id))
+            return{{false,"invalid user ID","invalid_user_id"},{}};
+        if(!Send({Type::FindUserById,{session_.token,user_id}}))
+            return{{false,"send failed"},{}};
+        Packet q;
+        if(!Recv(q))return{{false,"receive failed"},{}};
+        if(q.type==Type::Error)return{Error(q),{}};
+        if(q.type!=Type::UserFound||q.fields.size()!=2||q.fields[0]!=user_id||
+           !contracts::auth::wire::valid_lookup_display_name(q.fields[1])){
+            DisconnectLocked();
+            return{{false,"invalid user lookup response","invalid_response"},{}};
+        }
+        return{{true,"user found"},{q.fields[0],q.fields[1]}};
+    }
+
     OperationResult GetProfile()override{
         std::lock_guard lock(mutex_);
         if(!running_||session_.token.empty())return{false,"not authenticated"};

@@ -28,7 +28,8 @@ enum class Type : unsigned char {
     VerifyPhone=49, PhoneVerified=50,
     RequestPhoneLoginCode=51, PhoneLoginCodeIssued=52,
     PhoneLogin=53,
-    RefreshSession=54, RefreshSessionOk=55
+    RefreshSession=54, RefreshSessionOk=55,
+    FindUserById=56, UserFound=57
 };
 
 struct Packet {
@@ -47,19 +48,37 @@ inline std::string encode(const Packet& p) {
     return o;
 }
 
+inline bool valid_lookup_user_id(std::string_view value){
+    if(value.empty()||value.size()>128)return false;
+    for(unsigned char c:value)if(c<0x21||c>0x7e||c=='|')return false;
+    return true;
+}
+
+inline bool valid_lookup_display_name(std::string_view value){
+    if(value.size()>64)return false;
+    for(unsigned char c:value)if(c<0x20||c==0x7f||c=='|')return false;
+    return true;
+}
+
 inline Packet decode_line(std::string_view s) {
+    // Both socket readers consume the LF. Only a line terminator may be removed.
+    if(s.ends_with('\n'))s.remove_suffix(1);
+    if(s.ends_with('\r'))s.remove_suffix(1);
     std::vector<std::string> v;
     std::string c;
     for(char x:s){
-        if(x=='\r'||x=='\n')continue;
         if(x=='|'){v.push_back(std::move(c));c.clear();}
         else c.push_back(x);
     }
     v.push_back(std::move(c));
-    if(v.empty()||v[0].empty())throw std::invalid_argument("invalid packet");
+    if(v.empty()||v[0].empty()||v[0].find_first_of("\r\n")!=std::string::npos)throw std::invalid_argument("invalid packet");
     auto n=std::stoul(v[0]);
     if(n>255)throw std::invalid_argument("invalid packet type");
     Packet p{static_cast<Type>(n),{}};
+    // Lookup validators must see the original bytes. In particular, an invalid
+    // target counts against the actor's budget and cannot match another ID.
+    if(p.type!=Type::FindUserById&&p.type!=Type::UserFound&&s.find_first_of("\r\n")!=std::string_view::npos)
+        throw std::invalid_argument("invalid line break in packet");
     v.erase(v.begin());
     p.fields=std::move(v);
     return p;

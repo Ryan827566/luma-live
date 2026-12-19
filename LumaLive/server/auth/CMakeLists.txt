@@ -33,9 +33,14 @@ target_link_libraries(luma_auth_store_row_mutation_tests PRIVATE luma_auth)
 target_compile_features(luma_auth_store_row_mutation_tests PRIVATE cxx_std_20)
 add_test(NAME luma_auth_store_row_mutation_tests COMMAND luma_auth_store_row_mutation_tests)
 
+add_executable(luma_user_lookup_tests tests/UserLookupTests.cpp)
+target_link_libraries(luma_user_lookup_tests PRIVATE luma_auth luma_client_account)
+target_compile_features(luma_user_lookup_tests PRIVATE cxx_std_20)
+add_test(NAME luma_user_lookup_tests COMMAND luma_user_lookup_tests)
+
 # These regression executables use assert for both actions and assertions.
 # Keep them active in Release, where the shipped client is verified.
-foreach(test_target luma_auth_unit_tests luma_auth_integration_tests luma_sms_provider_tests luma_email_provider_tests luma_auth_store_row_mutation_tests)
+foreach(test_target luma_auth_unit_tests luma_auth_integration_tests luma_sms_provider_tests luma_email_provider_tests luma_auth_store_row_mutation_tests luma_user_lookup_tests)
   if(MSVC)
     target_compile_options(${test_target} PRIVATE /UNDEBUG /utf-8)
   else()

@@ -828,6 +828,19 @@ private:
         failures_.erase(LoginUserRateKey(user_id,remote));
     }
 
+    bool TooManyUserLookupRequests(const std::string& user_id){
+        const auto now=now_epoch();
+        std::lock_guard lock(rate_mutex_);
+        auto&state=failures_["user-lookup|"+user_id];
+        if(state.count==0||now-state.window_started>=60){
+            state={};
+            state.window_started=now;
+        }
+        if(state.count>=30)return true;
+        ++state.count;
+        return false;
+    }
+
     bool TooManyPhoneCodeRequests(const std::string& phone,const std::string& remote){
         const auto key="phone-code|"+phone+"|"+remote;
         const auto now=now_epoch();
@@ -1277,6 +1290,25 @@ private:
                 send(Type::ProfileOk,{it->second.id,it->second.username,it->second.email,it->second.display_name,it->second.avatar_url,it->second.phone});
             }
             return;
+
+        case Type::FindUserById: {
+            if(p.fields.empty()||p.fields[0]!=c.token){bad("invalid_session","invalid session");return;}
+            const auto user_id=require_session();
+            if(user_id.empty()){bad("invalid_session","session expired or invalid");return;}
+            std::lock_guard lock(store_mutex_);
+            if(users_.find(user_id)==users_.end()){bad("invalid_session","account no longer exists");return;}
+            if(TooManyUserLookupRequests(user_id)){bad("rate_limited","too many user lookup requests");return;}
+            if(p.fields.size()!=2||!luma::contracts::auth::wire::valid_lookup_user_id(p.fields[1])){
+                bad("invalid_user_id","invalid target user ID");return;
+            }
+            const auto target=users_.find(p.fields[1]);
+            if(target==users_.end()){bad("user_not_found","user was not found");return;}
+            if(!luma::contracts::auth::wire::valid_lookup_display_name(target->second.display_name)){
+                bad("profile_unavailable","public profile is unavailable");return;
+            }
+            send(Type::UserFound,{target->second.id,target->second.display_name});
+            return;
+        }
 
         case Type::UpdateProfile:
             if(p.fields.size()!=5||p.fields[0]!=c.token){bad("invalid_session","invalid session");return;}
@@ -2102,6 +2134,7 @@ private:
         case Type::LoginOk:
         case Type::LogoutOk:
         case Type::ProfileOk:
+        case Type::UserFound:
         case Type::UpdateProfileOk:
         case Type::DeleteAccountOk:
         case Type::EmailVerificationIssued:

@@ -5,6 +5,12 @@
 
 namespace luma::contracts::auth {
 
+// Minimal information discoverable by an authenticated exact-ID lookup.
+struct PublicUserProfile {
+    std::string user_id;
+    std::string display_name;
+};
+
 struct UserProfile {
     std::string user_id;
     std::string username;

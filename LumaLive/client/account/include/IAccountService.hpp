@@ -15,6 +15,11 @@ struct OperationResult {
     std::string code;
 };
 
+struct UserLookupResult {
+    OperationResult result;
+    contracts::auth::PublicUserProfile profile;
+};
+
 class IAccountService {
 public:
     virtual ~IAccountService() = default;
@@ -35,6 +40,7 @@ public:
     virtual OperationResult RefreshSession() = 0;
 
     virtual OperationResult GetProfile() = 0;
+    virtual UserLookupResult FindUserById(std::string user_id) = 0;
     virtual OperationResult UpdateProfile(std::string username,std::string email,std::string display_name,std::string avatar_url) = 0;
     virtual OperationResult DeleteAccount() = 0;
 
