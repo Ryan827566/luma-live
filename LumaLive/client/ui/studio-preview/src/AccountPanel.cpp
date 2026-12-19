@@ -1,12 +1,14 @@
 #include "AccountPanel.hpp"
 #include "AccountConnectionSettings.hpp"
 #include "IAccountService.hpp"
+#include "contracts/auth/AuthWire.hpp"
 #include "UiTheme.hpp"
 #include "UiAccessibility.hpp"
 #include "TranscriptView.hpp"
 #include "PhoneRegion.hpp"
 #include <array>
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <mutex>
 #include <optional>
@@ -21,7 +23,7 @@ using Result = luma::client::account::OperationResult;
 enum class Page { Login, Register, Recovery, Profile, Security, Devices, Service };
 enum class Action { None, Connect, Login, Register, RequestReset, Reset, Profile, Logout,
     Refresh, Validate, RequestEmail, VerifyEmail, RequestPhone, VerifyPhone, PhoneCode, PhoneLogin,
-    Password, EnableMfa, DisableMfa, Sessions, Revoke, RevokeOthers, Events, Delete };
+    Password, EnableMfa, DisableMfa, Sessions, Revoke, RevokeOthers, Events, Delete, FindUser };
 constexpr int TabBase=2100, FieldBase=2120, LabelBase=2140, Primary=2160, Secondary=2161,
     Third=2162, Status=2163, Detail=2164, Mode=2165, Confirm=2166, Cancel=2167, Reveal=2168,
     RegisterLink=2170, RecoveryLink=2171, BackLink=2172, MethodLink=2173, MfaLink=2174, ResetCodeLink=2175, MoreLink=2176, Country=2177;
@@ -51,6 +53,10 @@ LRESULT CALLBACK SubmitEdit(HWND h,UINT m,WPARAM w,LPARAM l,UINT_PTR id,DWORD_PT
     return DefSubclassProc(h,m,w,l);
 }
 const wchar_t* ErrorLabel(const std::string& error) {
+    if(error=="invalid_user_id")return UiLabel(L"用户 ID 需为 1–128 个 ASCII 可见字符，不能包含空格或 |。",L"Use 1–128 visible ASCII characters for the user ID, without spaces or |.");
+    if(error=="user_not_found")return UiLabel(L"未找到该用户，请检查用户 ID。",L"User not found. Check the user ID.");
+    if(error=="profile_unavailable")return UiLabel(L"暂时无法显示该用户的公开资料。",L"This public profile is currently unavailable.");
+    if(error=="invalid_response")return UiLabel(L"账户服务返回了无效信息，请重新连接后再试。",L"The account service returned invalid data. Reconnect and try again.");
     if(error=="tls_configuration"||error=="tls_failed")return UiLabel(L"账户服务的安全连接不可用，请联系服务管理员。",L"A secure account connection is unavailable. Contact your administrator.");
     if(error=="storage_error")return UiLabel(L"服务器暂时无法保存账户信息，请稍后重试。",L"The server could not save your account. Please try again later.");
     if(error=="invalid_registration")return UiLabel(L"注册信息未通过验证，请检查用户名和邮箱。",L"Check your username and email before registering.");
@@ -78,6 +84,7 @@ const wchar_t* SuccessLabel(Action action) {
     case Action::PhoneCode:return UiLabel(L"如该手机号已绑定账户，请查收登录验证码。",L"If this phone number is linked to an account, check for a sign-in code.");
     case Action::Logout:return UiLabel(L"已退出登录。",L"You are signed out.");
     case Action::Delete:return UiLabel(L"账户已删除。",L"Your account has been deleted.");
+    case Action::FindUser:return UiLabel(L"已找到用户。此查询不会添加联系人。",L"User found. This search does not add a contact.");
     case Action::Password:case Action::Reset:return UiLabel(L"密码已更新，请重新登录。",L"Password updated. Sign in again.");
     case Action::EnableMfa:return UiLabel(L"已启用双重验证。请保存右侧密钥和恢复码。",L"Two-step verification is on. Save the key and recovery codes on the right.");
     default:return UiLabel(L"已完成。",L"Done.");
@@ -112,6 +119,8 @@ struct Snapshot {
     contracts::auth::UserProfile profile;contracts::auth::SecuritySummary security;
     std::vector<contracts::auth::DeviceSession> sessions;
     std::vector<contracts::auth::SecurityEvent> events;
+    contracts::auth::PublicUserProfile lookupProfile;
+    std::string lookupOwner,lookupTarget;std::uint64_t lookupGeneration{};
 };
 struct Worker {
     std::unique_ptr<Service> service{luma::client::account::CreateAccountService()};
@@ -130,6 +139,8 @@ struct AccountPanel::Impl {
     Snapshot state;Page page{Page::Login};Action first{},second{},thirdAction{},pending{};
     std::wstring statusText;std::string host{"127.0.0.1"};std::uint16_t port{9100};
     std::string phoneChallenge,verifyChallenge,phoneNumber,verifyNumber,pendingDevice;
+    std::optional<contracts::auth::PublicUserProfile> foundUser;
+    std::uint64_t lookupGeneration{};
     bool busy{},validating{},error{},showPassword{};UINT dpi{96};ULONGLONG nextValidationAt{};
     bool showMfa{},showMethods{},resetCode{},smsCode{};
     int entranceTop{};
@@ -137,7 +148,10 @@ struct AccountPanel::Impl {
     ~Impl(){Close();if(body)DeleteObject(body);if(heading)DeleteObject(heading);DeleteObject(background);DeleteObject(surface);}
     int S(int value)const{return MulDiv(value,int(dpi),96);}
     bool IsAuthenticated()const{return window&&state.connected&&state.authenticated&&state.expires_at_epoch_seconds>std::time(nullptr);}
-    void Close(){if(window){DestroyWindow(window);window=nullptr;}worker.reset();}
+    bool IsLookupPage()const{return page==Page::Profile&&section==1;}
+    void ClearLookup(){++lookupGeneration;foundUser.reset();}
+    void HideLookup(){ClearLookup();if(detail&&IsLookupPage()){RefreshDetail();Notice(L"");}}
+    void Close(){ClearLookup();if(window){DestroyWindow(window);window=nullptr;}worker.reset();}
     HWND Make(int id,const wchar_t* cls,const wchar_t* label,DWORD style=0) {
         auto h=CreateWindowExW(0,cls,label,WS_CHILD|WS_CLIPSIBLINGS|style,0,0,1,1,window,reinterpret_cast<HMENU>(INT_PTR(id)),GetModuleHandleW(nullptr),nullptr);
         SendMessageW(h,WM_SETFONT,reinterpret_cast<WPARAM>(body),TRUE);return h;
@@ -180,6 +194,7 @@ struct AccountPanel::Impl {
         ShowWindow(primary,a==Action::None?SW_HIDE:SW_SHOW);ShowWindow(secondary,b==Action::None?SW_HIDE:SW_SHOW);ShowWindow(third,c==Action::None?SW_HIDE:SW_SHOW);
     }
     void Configure(){
+        ClearLookup();
         pending=Action::None;showPassword=false;fieldCount=0;
         SetWindowTextW(reveal,UiLabel(L"显示密码",L"Show password"));
         for(int i=0;i<6;++i){SetWindowTextW(fields[i],L"");secrets[i]=false;ShowWindow(fields[i],SW_HIDE);ShowWindow(labels[i],SW_HIDE);}
@@ -209,6 +224,8 @@ struct AccountPanel::Impl {
             Buttons(resetCode?Action::Reset:Action::None,UiLabel(L"重置密码",L"Reset password"),resetCode?Action::None:Action::RequestReset,UiLabel(L"发送重置邮件",L"Send reset email"));
             ShowWindow(links[2],SW_SHOW);ShowWindow(links[5],resetCode?SW_HIDE:SW_SHOW);break;
         case Page::Profile:
+            setModes({UiLabel(L"我的资料",L"My profile"),UiLabel(L"查找用户",L"Find user")});
+            if(section==1){Field(0,UiLabel(L"目标用户 ID",L"User ID to find"));Buttons(Action::FindUser,UiLabel(L"查询",L"Find user"));break;}
             Field(0,UiLabel(L"用户名",L"Username"),Wide(state.profile.username));Field(1,UiLabel(L"邮箱",L"Email"),Wide(state.profile.email));Field(2,UiLabel(L"显示名称",L"Display name"),Wide(state.profile.display_name));Field(3,UiLabel(L"头像地址（可选）",L"Avatar URL (optional)"),Wide(state.profile.avatar_url));Buttons(Action::Profile,UiLabel(L"保存资料",L"Save changes"),Action::Logout,UiLabel(L"退出登录",L"Sign out"),Action::Delete,UiLabel(L"删除账户",L"Delete account"));break;
         case Page::Security:
             setModes({UiLabel(L"邮箱验证",L"Verify email"),UiLabel(L"手机验证",L"Verify phone"),UiLabel(L"修改密码",L"Change password"),UiLabel(L"双重验证",L"Two-step verification"),UiLabel(L"安全记录",L"Security activity")});
@@ -229,7 +246,13 @@ struct AccountPanel::Impl {
     }
     void RefreshDetail(){
         std::wstring text;
-        if(state.authenticated){text=Wide(state.profile.display_name)+L"\r\n"+Wide(state.profile.email)+L"\r\n\r\n";
+        SetAccessibleName(detail,IsLookupPage()?UiLabel(L"用户查询结果",L"User search result"):UiLabel(L"账户详情",L"Account details"));
+        if(IsLookupPage()){
+            text=UiLabel(L"按用户 ID 查询公开资料。此功能仅查询，不会添加联系人。",L"Find a public profile by user ID. This search does not add a contact.");
+            if(IsAuthenticated()&&foundUser)text=std::wstring(UiLabel(L"查询到的用户 ID",L"Found user ID"))+L"\r\n"+Wide(foundUser->user_id)+L"\r\n\r\n"+
+                UiLabel(L"显示名称",L"Display name")+L"\r\n"+Wide(foundUser->display_name)+L"\r\n\r\n"+
+                UiLabel(L"仅查询，未添加为联系人。",L"Search only. No contact has been added.");
+        }else if(state.authenticated){text=Wide(state.profile.display_name)+L"\r\n"+Wide(state.profile.email)+L"\r\n\r\n";
             if(page==Page::Profile&&!state.profile.user_id.empty())text+=std::wstring(UiLabel(L"用户 ID",L"User ID"))+L"\r\n"+Wide(state.profile.user_id)+L"\r\n\r\n";
             text+=state.security.email_verified?UiLabel(L"邮箱已验证",L"Email verified"):UiLabel(L"邮箱未验证",L"Email not verified");text+=L"\r\n";
             text+=state.security.phone_verified?UiLabel(L"手机已验证",L"Phone verified"):UiLabel(L"手机未验证",L"Phone not verified");text+=L"\r\n";
@@ -345,6 +368,10 @@ struct AccountPanel::Impl {
     bool Required(int i){if(Text(fields[i]).empty()){Notice(UiLabel(L"请填写必填信息。",L"Complete the required fields."),true);SetFocus(fields[i]);return false;}return true;}
     void Start(Action action,bool confirmed=false){
         if(busy||action==Action::None)return;
+        if(action==Action::FindUser){
+            ClearLookup();RefreshDetail();
+            if(!IsLookupPage()||!IsAuthenticated()){Notice(ErrorLabel("invalid_session"),true);return;}
+        }
         if((action==Action::Delete||action==Action::Revoke||action==Action::RevokeOthers||action==Action::DisableMfa)&&!confirmed){
             std::wstring prompt=action==Action::Delete?UiLabel(L"删除账户后无法恢复，确认继续？",L"Deleting your account cannot be undone. Continue?"):UiLabel(L"确认执行此安全操作？",L"Confirm this security action?");
             if(action==Action::Revoke){const auto index=SendMessageW(mode,CB_GETCURSEL,0,0);if(index<0||size_t(index)>=state.sessions.size())return;pendingDevice=state.sessions[index].session_id;prompt=UiLabel(L"确认退出设备：",L"Sign out device: ")+Wide(state.sessions[index].device_name)+L"?";}
@@ -352,6 +379,9 @@ struct AccountPanel::Impl {
         }
         pending=Action::None;ShowWindow(confirm,SW_HIDE);ShowWindow(cancel,SW_HIDE);Enable();
         std::array<std::string,6> values;for(int i=0;i<6;++i)values[i]=UiUtf8(Text(fields[i]).c_str());
+        if(action==Action::FindUser&&!contracts::auth::wire::valid_lookup_user_id(values[0])){
+            Notice(ErrorLabel("invalid_user_id"),true);SetFocus(fields[0]);return;
+        }
         auto required=[&](std::initializer_list<int> indices){for(int i:indices)if(!Required(i))return false;return true;};
         if((action==Action::Login&&!required({0,1}))||(action==Action::Register&&!required({0,1,3,4}))||(action==Action::Reset&&!required({1,2,3}))||(action==Action::Password&&!required({0,1,2}))||((action==Action::RequestReset||action==Action::RequestPhone||action==Action::PhoneCode||action==Action::VerifyEmail||action==Action::DisableMfa)&&!required({0})))return;
         if(action==Action::Register){
@@ -386,8 +416,10 @@ struct AccountPanel::Impl {
         // Configure clears every field on page changes, sign-in success and sign-out.
         for(int i=0;i<6;++i)if(secrets[i]&&action!=Action::Login)SetWindowTextW(fields[i],L"");
         auto shared=worker;const auto address=action==Action::Connect?values[0]:host;const auto servicePort=action==Action::Connect?static_cast<std::uint16_t>(std::stoul(values[1])):port;
-        try{std::thread([shared,action,address,servicePort,values=std::move(values),challenge,device]()mutable{
+        const auto requestGeneration=lookupGeneration;const auto requestOwner=state.profile.user_id;
+        try{std::thread([shared,action,address,servicePort,values=std::move(values),challenge,device,requestGeneration,requestOwner]()mutable{
             Snapshot out;out.action=action;if(action==Action::PhoneCode)out.requestedPhone=values[0];auto& s=*shared->service;
+            if(action==Action::FindUser){out.lookupGeneration=requestGeneration;out.lookupOwner=requestOwner;out.lookupTarget=values[0];}
             try{
                 Result result{true,{}};
                 if(action!=Action::Logout&&(action==Action::Connect||!s.IsRunning()))result=s.Connect(address,servicePort);
@@ -400,6 +432,7 @@ struct AccountPanel::Impl {
                 case Action::RequestReset:result=s.RequestPasswordReset(values[0]);break;
                 case Action::Reset:result=s.ResetPassword(values[1],values[2]);break;
                 case Action::Profile:result=s.UpdateProfile(values[0],values[1],values[2],values[3]);break;
+                case Action::FindUser:{auto lookup=s.FindUserById(values[0]);result=std::move(lookup.result);if(result.success)out.lookupProfile=std::move(lookup.profile);break;}
                 case Action::Logout:result=s.Logout();s.Stop();result={true,{}};break;
                 case Action::Refresh:result=s.RefreshSession();break;
                 case Action::RequestEmail:result=s.RequestEmailVerification();break;
@@ -449,11 +482,30 @@ struct AccountPanel::Impl {
     }
     void Poll(){
         std::optional<Snapshot> completed;{std::lock_guard lock(worker->mutex);completed.swap(worker->completed);}
-        if(!completed){if(state.authenticated&&!busy&&(!IsAuthenticated()||GetTickCount64()>=nextValidationAt))StartValidation();return;}
+        if(!completed){
+            if(state.authenticated&&!IsAuthenticated()&&foundUser){ClearLookup();if(IsLookupPage()){RefreshDetail();Notice(L"");}}
+            if(state.authenticated&&!busy&&(!IsAuthenticated()||GetTickCount64()>=nextValidationAt))StartValidation();return;
+        }
+        // Lookup payloads belong to one request, page and account. Validation snapshots
+        // deliberately have no lookup payload; keep a valid displayed result separately.
+        const auto previousUser=state.profile.user_id;
+        const bool currentLookupReply=completed->action==Action::FindUser&&
+            completed->lookupGeneration==lookupGeneration&&completed->lookupOwner==previousUser&&
+            completed->lookupOwner==completed->profile.user_id&&IsLookupPage()&&IsAuthenticated()&&
+            IsWindowVisible(window)&&completed->lookupTarget==UiUtf8(Text(fields[0]).c_str())&&
+            (!completed->result.success||completed->lookupProfile.user_id==completed->lookupTarget);
+        auto lookupProfile=std::move(completed->lookupProfile);
+        completed->lookupProfile={};completed->lookupOwner.clear();completed->lookupTarget.clear();
         busy=false;validating=false;const bool wasAuthenticated=state.authenticated;state=std::move(*completed);const auto action=state.action;
+        if(!state.result.success||!IsAuthenticated()||previousUser!=state.profile.user_id){ClearLookup();if(IsLookupPage())RefreshDetail();}
+        if(action==Action::FindUser){
+            if(state.result.success&&currentLookupReply&&IsAuthenticated())foundUser=std::move(lookupProfile);
+            else ClearLookup();
+            if(IsLookupPage())RefreshDetail();
+        }
         if(action==Action::Validate){
             nextValidationAt=GetTickCount64()+60000;
-            if(state.result.success&&IsAuthenticated()){Enable();return;}
+            if(state.result.success&&IsAuthenticated()){if(IsLookupPage())RefreshDetail();Enable();return;}
             state.authenticated=false;state.expires_at_epoch_seconds=0;
             if(state.result.success)state.result={false,"session expired","invalid_session"};
         }else if(state.authenticated&&!wasAuthenticated)nextValidationAt=GetTickCount64()+60000;
@@ -462,8 +514,11 @@ struct AccountPanel::Impl {
         if(success&&state.authenticated&&(action==Action::Login||action==Action::PhoneLogin)){page=Page::Profile;section=0;Configure();if(IsWindowVisible(window))SetFocus(fields[0]);}
         else if((success&&(action==Action::Register||action==Action::Reset||action==Action::Password||action==Action::Logout||action==Action::Delete))||(wasAuthenticated&&!state.authenticated)){page=Page::Login;section=0;showMfa=false;showMethods=false;resetCode=false;phoneChallenge.clear();verifyChallenge.clear();Configure();if(IsWindowVisible(window))SetFocus(fields[0]);}
         else if(success&&(action==Action::Profile||action==Action::Connect||action==Action::Refresh||action==Action::DisableMfa||action==Action::VerifyEmail||action==Action::VerifyPhone||action==Action::Revoke||action==Action::RevokeOthers||action==Action::Sessions)){if(page==Page::Devices||action==Action::DisableMfa)Configure();else RefreshDetail();}
-        if(success){
-            if(action==Action::Connect&&!state.settingsError.empty())Notice((std::wstring(SuccessLabel(action))+L" "+state.settingsError).c_str(),true);
+        if(action==Action::FindUser&&!currentLookupReply&&IsAuthenticated()){
+            if(IsLookupPage())Notice(L"");
+        }else if(success){
+            if(action==Action::FindUser)Notice(foundUser?SuccessLabel(action):L"");
+            else if(action==Action::Connect&&!state.settingsError.empty())Notice((std::wstring(SuccessLabel(action))+L" "+state.settingsError).c_str(),true);
             else Notice(SuccessLabel(action));
             if(action==Action::Events)RefreshDetail();
             if(action==Action::PhoneCode){
@@ -509,6 +564,7 @@ struct AccountPanel::Impl {
             UiTheme::Fill(dc,RECT{S(formX),S(144),S(formX+contentWidth),S(145)},UiTheme::Border);
             const wchar_t* label=UiLabel(L"账户状态",L"Account status");
             if(page==Page::Service)label=UiLabel(L"连接说明",L"Connection details");
+            if(IsLookupPage())label=UiLabel(L"用户查询结果",L"User search result");
             if(page==Page::Devices)label=UiLabel(L"已登录的设备",L"Signed-in devices");
             if(page==Page::Security&&section==3)label=UiLabel(L"双重验证信息",L"Two-step verification details");
             if(page==Page::Security&&section==4)label=UiLabel(L"近期安全活动",L"Recent security activity");
@@ -533,9 +589,14 @@ struct AccountPanel::Impl {
     LRESULT Handle(UINT m,WPARAM w,LPARAM l){
         switch(m){
         case WM_SIZE:Layout();return 0;
+        case WM_SHOWWINDOW:
+            if(!w)HideLookup();break;
         case WM_TIMER:Poll();return 0;
         case WM_COMMAND:{const int id=LOWORD(w);
-            if((id==FieldBase&&HIWORD(w)==EN_CHANGE)||(id==Country&&HIWORD(w)==CBN_SELCHANGE)){PhoneEdited();return 0;}
+            if((id==FieldBase&&HIWORD(w)==EN_CHANGE)||(id==Country&&HIWORD(w)==CBN_SELCHANGE)){
+                if(id==FieldBase&&IsLookupPage()){ClearLookup();RefreshDetail();if(!busy||validating)Notice(L"");}
+                PhoneEdited();return 0;
+            }
             if(id>=RegisterLink&&id<=MoreLink&&HIWORD(w)==BN_CLICKED&&!busy&&!state.authenticated){
                 if(!(GetWindowLongPtrW(links[id-RegisterLink],GWL_STYLE)&WS_VISIBLE))return 0;
                 if(id==RegisterLink)Entrance(Page::Register);
@@ -566,7 +627,7 @@ struct AccountPanel::Impl {
 AccountPanel::AccountPanel():impl_(std::make_unique<Impl>()){}
 AccountPanel::~AccountPanel()=default;
 void AccountPanel::Open(HWND owner){impl_->Open(owner);}
-void AccountPanel::Hide(){if(impl_->window)ShowWindow(impl_->window,SW_HIDE);}
+void AccountPanel::Hide(){if(impl_->window){impl_->HideLookup();ShowWindow(impl_->window,SW_HIDE);}}
 void AccountPanel::Place(RECT bounds,UINT dpi){if(impl_->dpi!=dpi){impl_->dpi=dpi;impl_->Fonts();}MoveWindow(impl_->window,bounds.left,bounds.top,bounds.right-bounds.left,bounds.bottom-bounds.top,TRUE);impl_->Layout();}
 bool AccountPanel::CancelPendingAction(){return impl_->CancelPending();}
 void AccountPanel::FocusEntry(){if(impl_->window&&IsWindowVisible(impl_->window)&&!impl_->state.authenticated)SetFocus(impl_->fields[0]);}
