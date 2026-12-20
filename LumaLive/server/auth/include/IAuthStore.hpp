@@ -37,6 +37,19 @@ struct AuthSecurityEventRecord {
     std::int64_t created_at_epoch_seconds{0};
 };
 
+struct FriendRequestRecord {
+    std::string sender_id;
+    std::string recipient_id;
+    std::int64_t created_at_epoch_seconds{};
+};
+
+enum class FriendRequestOutcome {
+    Created,
+    AlreadyPending,
+    IncomingPending,
+    UserNotFound
+};
+
 class IAuthStore {
 public:
     virtual ~IAuthStore() = default;
@@ -55,6 +68,17 @@ public:
 
     virtual shared::contracts::Result DeleteUser(
         std::string_view user_id) = 0;
+
+    // Caller supplies the authenticated sender and the server timestamp.
+    // Keep the first request for an unordered pair, including its direction.
+    // Only inspect outcome on success.
+    virtual shared::contracts::Result SendFriendRequest(
+        const FriendRequestRecord& request, FriendRequestOutcome& outcome) = 0;
+
+    // The newest 100 pending requests to this account, tied by sender ID
+    // in ascending byte order. Never return stale records on failure.
+    virtual shared::contracts::Result ListIncomingFriendRequests(
+        std::string_view recipient_id, std::vector<FriendRequestRecord>& requests) = 0;
 
     virtual shared::contracts::Result LoadSecurityEvents(
         std::vector<AuthSecurityEventRecord>& events) = 0;

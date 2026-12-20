@@ -48,6 +48,15 @@ public:
         return result;
     }
     shared::contracts::Result DeleteUser(std::string_view id)override{return delegate->DeleteUser(id);}
+    shared::contracts::Result SendFriendRequest(
+        const FriendRequestRecord& request, FriendRequestOutcome& outcome)override{
+        if(mailbox->rejectStorage)return shared::contracts::Result::Failure(shared::contracts::ErrorCode::Internal,"fixture storage rejection");
+        return delegate->SendFriendRequest(request,outcome);
+    }
+    shared::contracts::Result ListIncomingFriendRequests(
+        std::string_view recipient_id,std::vector<FriendRequestRecord>& requests)override{
+        return delegate->ListIncomingFriendRequests(recipient_id,requests);
+    }
     shared::contracts::Result LoadSecurityEvents(std::vector<AuthSecurityEventRecord>& rows)override{return delegate->LoadSecurityEvents(rows);}
     shared::contracts::Result AppendSecurityEvent(const AuthSecurityEventRecord& row)override{return delegate->AppendSecurityEvent(row);}
 };
