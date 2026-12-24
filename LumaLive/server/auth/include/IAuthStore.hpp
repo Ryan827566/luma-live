@@ -91,10 +91,17 @@ public:
 
     // Return up to 100 symmetric contacts in ascending byte order, strictly after
     // after_id. An empty cursor starts the list. A deleted cursor stays valid.
-    // On failure clear ids and set has_more to false.
+    // Optional relationship_ids holds each peer's accepted request ID in the same order.
+    // On failure clear both outputs and set has_more to false.
     virtual shared::contracts::Result ListContactPage(
         std::string_view user_id, std::string_view after_id,
-        std::vector<std::string>& ids, bool& has_more) = 0;
+        std::vector<std::string>& ids, bool& has_more,
+        std::vector<std::int64_t>* relationship_ids = nullptr) = 0;
+
+    // Either party can remove only this accepted request. A stale ID is a no-op.
+    virtual shared::contracts::Result RemoveContact(
+        std::string_view user_id, std::string_view peer_id,
+        std::int64_t relationship_id, bool& removed) = 0;
 
     shared::contracts::Result ListContactIds(
         std::string_view user_id, std::vector<std::string>& ids) {

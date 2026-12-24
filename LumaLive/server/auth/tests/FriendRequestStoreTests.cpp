@@ -6,6 +6,7 @@
 #include <future>
 #include <iostream>
 #include <latch>
+#include <map>
 #include <source_location>
 #include <string>
 #include <string_view>
@@ -19,6 +20,7 @@ using Outcome = FriendRequestOutcome;
 using Decision = FriendDecisionOutcome;
 using Rows = std::vector<Request>;
 using Ids = std::vector<std::string>;
+using RelationshipIds = std::vector<std::int64_t>;
 using Location = std::source_location;
 
 struct Failure { const char* reason; unsigned line; };
@@ -129,16 +131,27 @@ void Contacts(IAuthStore& store, std::string_view id, const Ids& expected,
     Check(actual == expected, "wrong contacts, order or stale output", at);
 }
 
-void ContactPage(IAuthStore& store, std::string_view user, std::string_view after,
-                 const Ids& expected, bool more, ErrorCode code = ErrorCode::None,
-                 Location at = Location::current()) {
+RelationshipIds ContactPage(IAuthStore& store, std::string_view user, std::string_view after,
+                            const Ids& expected, bool more, ErrorCode code = ErrorCode::None,
+                            Location at = Location::current()) {
     // Reuse the previous page's last ID and output buffer in one call.
     Ids actual{"stale", std::string(after)};
     bool has_more = !more;
-    const auto result = store.ListContactPage(user, actual.back(), actual, has_more);
+    RelationshipIds relationships{-1};
+    const auto result = store.ListContactPage(user, actual.back(), actual, has_more, &relationships);
     Check(result.Code() == code, "wrong contact page status", at);
     Check(actual == expected, "wrong contact page, order or stale output", at);
     Check(has_more == more, "incorrect or stale contact continuation flag", at);
+    Check(relationships.size() == actual.size(), "wrong relationship count or stale output", at);
+    return relationships;
+}
+
+void Remove(IAuthStore& store, std::string_view user, std::string_view peer, std::int64_t id,
+            bool expected, ErrorCode code = ErrorCode::None, Location at = Location::current()) {
+    bool removed = !expected;
+    const auto result = store.RemoveContact(user, peer, id, removed);
+    Check(result.Code() == code, "wrong contact removal status", at);
+    Check(removed == expected, "incorrect or stale contact removal result", at);
 }
 
 void Validate(Accounts& accounts, const std::string& a, const std::string& b) {
@@ -150,6 +163,9 @@ void Validate(Accounts& accounts, const std::string& a, const std::string& b) {
     Decide(store, {a, b, 1, 0}, true, invalid);
     Decide(store, {a, b, 1, -1}, false, invalid);
     Decide(store, {a, a, 1, 1}, true, invalid);
+    Remove(store, a, b, 0, false, invalid);
+    Remove(store, a, b, -1, false, invalid);
+    Remove(store, a, a, 1, false, invalid);
     const auto limit = accounts.Add(std::string(128 - accounts.prefix.size(), 'x'));
     for (const auto& id : {std::string{}, a + '\0' + "trailing", limit + "x"}) {
         RejectSend(store, {id, b, 1}, invalid);
@@ -157,6 +173,8 @@ void Validate(Accounts& accounts, const std::string& a, const std::string& b) {
         Inbox(store, id, {}, invalid);
         Decide(store, {id, b, 1, 1}, true, invalid);
         Decide(store, {b, id, 1, 1}, false, invalid);
+        Remove(store, id, b, 1, false, invalid);
+        Remove(store, b, id, 1, false, invalid);
         Contacts(store, id, {}, invalid);
         ContactPage(store, id, a, {}, false, invalid);
         if (!id.empty()) ContactPage(store, a, id, {}, false, invalid);
@@ -201,6 +219,7 @@ void Lifecycle(Accounts& accounts, IAuthStore* second) {
     Inbox(first, b, {}, ErrorCode::InvalidState);
     RejectSend(first, ab, ErrorCode::InvalidState);
     Decide(first, pending.back(), true, ErrorCode::InvalidState);
+    Remove(first, a, b, pending.back().request_id, false, ErrorCode::InvalidState);
     Contacts(first, a, {}, ErrorCode::InvalidState);
     ContactPage(first, a, b, {}, false, ErrorCode::InvalidState);
     Check(first.Open().IsOk(), "reopen first store");
@@ -295,6 +314,47 @@ void Decisions(Accounts& accounts, IAuthStore& peer) {
     Contacts(first, d, {});
     Contacts(peer, b, {});
     std::cout << "PASS decision ownership, same-second retries and symmetric contact lifecycle\n";
+}
+
+void ContactRemoval(Accounts& accounts, IAuthStore& peer) {
+    auto& first = accounts.store;
+    const auto a = accounts.Add("remove_a"), b = accounts.Add("remove_b"), c = accounts.Add("remove_c");
+    const Request ab{a, b, 105}, bc{b, c, 106};
+    Check(Send(first, bc) == Outcome::Created, "send unrelated request");
+    const auto other = Inbox(peer, c, {bc}).front();
+    Check(Decide(peer, other, true) == Decision::Accepted, "accept unrelated request");
+
+    Check(Send(first, ab) == Outcome::Created, "send before removal");
+    const auto original = Inbox(peer, b, {ab}).front();
+    const auto id = original.request_id;
+    Remove(first, a, b, id, false);
+    Remove(peer, b, a, id, false);
+    Inbox(first, b, {original});
+    Check(Decide(peer, original, true) == Decision::Accepted, "accept before removal");
+    Remove(peer, c, b, id, false);
+    Remove(first, a, c, id, false);
+    Remove(first, a, b, other.request_id, false);
+    Check(ContactPage(peer, b, {}, {a, c}, false) == RelationshipIds{id, other.request_id},
+          "mixed-direction relationship order");
+    Check(ContactPage(first, a, {}, {b}, false) == RelationshipIds{id}, "sender relationship ID");
+
+    Remove(first, a, b, id, true);
+    Remove(peer, b, a, id, false);
+    Contacts(peer, a, {});
+    Contacts(first, b, {c});
+    Check(Send(first, original) == Outcome::Created, "resend after removal");
+    const auto retry = Inbox(peer, b, {ab}).front();
+    Check(retry.request_id != id, "reused removed relationship ID");
+    Check(Decide(peer, retry, true) == Decision::Accepted, "accept after removal");
+    Remove(first, a, b, id, false);
+    Remove(peer, b, a, id, false);
+    Check(ContactPage(first, b, {}, {a, c}, false) == RelationshipIds{retry.request_id, other.request_id},
+          "stale removal affected replacement or unrelated relationship");
+    Remove(peer, b, a, retry.request_id, true);
+    Contacts(first, a, {});
+    Contacts(peer, b, {c});
+    Contacts(first, c, {b});
+    std::cout << "PASS symmetric contact removal, pending protection and stale relationship IDs\n";
 }
 
 void DecisionRace(Accounts& accounts, IAuthStore& peer) {
@@ -394,10 +454,12 @@ void Ordering(Accounts& accounts, IAuthStore& peer) {
     std::cout << "PASS newest 100, byte-order ties and next row\n";
 
     Ids contacts;
+    std::map<std::string, std::int64_t> accepted;
     const auto accept_page = [&](const Rows& rows) {
         for (const auto& request : rows) {
             Check(Decide(accounts.store, request, true) == Decision::Accepted, "accept ordered request");
             contacts.push_back(request.sender_id);
+            accepted.emplace(request.sender_id, request.request_id);
         }
     };
     accept_page(page);
@@ -409,8 +471,12 @@ void Ordering(Accounts& accounts, IAuthStore& peer) {
     const Ids first(contacts.begin(), contacts.begin() + 100);
     const Ids last(contacts.begin() + 100, contacts.end());
     Contacts(peer, target, first);
-    ContactPage(peer, target, {}, first, true);
-    ContactPage(accounts.store, target, first.back(), last, false);
+    const auto first_ids = ContactPage(peer, target, {}, first, true);
+    const auto last_ids = ContactPage(accounts.store, target, first.back(), last, false);
+    for (std::size_t i = 0; i < first.size(); ++i)
+        Check(first_ids[i] == accepted.at(first[i]), "first page relationship mismatch");
+    for (std::size_t i = 0; i < last.size(); ++i)
+        Check(last_ids[i] == accepted.at(last[i]), "second page relationship mismatch");
     ContactPage(peer, target, contacts.back(), {}, false);
     ContactPage(peer, target, contacts[3], Ids(contacts.begin() + 4, contacts.end()), false);
     ContactPage(peer, target, contacts[2], Ids(contacts.begin() + 3, contacts.end() - 1), true);
@@ -438,6 +504,7 @@ void Run(const std::string& connection) {
     Lifecycle(accounts, second.get());
     auto& peer = second ? *second : *first;
     Decisions(accounts, peer);
+    ContactRemoval(accounts, peer);
     DecisionRace(accounts, peer);
     ResendRace(accounts, peer);
     Race(accounts, peer, true);

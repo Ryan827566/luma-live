@@ -170,30 +170,57 @@ public:
 
     shared::contracts::Result ListContactPage(
         std::string_view user_id,std::string_view after_id,
-        std::vector<std::string>& ids,bool& has_more) override {
+        std::vector<std::string>& ids,bool& has_more,
+        std::vector<std::int64_t>* relationship_ids) override {
         std::lock_guard lock(mutex_);
         // The caller may reuse ids.back() as the next cursor.
         const std::string id(user_id),after(after_id);
         ids.clear();
+        if(relationship_ids)relationship_ids->clear();
         has_more=false;
         if(!opened_)return shared::contracts::Result::Failure(
             shared::contracts::ErrorCode::InvalidState,"auth store is not open");
         if(!ValidFriendId(id)||(!after.empty()&&!ValidFriendId(after)))return shared::contracts::Result::Failure(
             shared::contracts::ErrorCode::InvalidArgument,"invalid user ID or contact cursor");
-        // Keep only the smallest page while scanning links in arbitrary order.
+        // Keep each peer and its accepted request together in a bounded heap.
+        std::vector<std::pair<std::string_view,std::int64_t>> page;
         for(const auto& [request,accepted]:friend_requests_){
             if(!accepted||(request.sender_id!=id&&request.recipient_id!=id))continue;
             const auto& peer=request.sender_id==id?request.recipient_id:request.sender_id;
             if(peer<=after)continue;
-            ids.push_back(peer);
-            std::push_heap(ids.begin(),ids.end());
-            if(ids.size()>100){
+            page.emplace_back(peer,request.request_id);
+            std::push_heap(page.begin(),page.end());
+            if(page.size()>100){
                 has_more=true;
-                std::pop_heap(ids.begin(),ids.end());
-                ids.pop_back();
+                std::pop_heap(page.begin(),page.end());
+                page.pop_back();
             }
         }
-        std::sort_heap(ids.begin(),ids.end());
+        std::sort_heap(page.begin(),page.end());
+        ids.reserve(page.size());
+        if(relationship_ids)relationship_ids->reserve(page.size());
+        for(const auto& [peer,request_id]:page){
+            ids.emplace_back(peer);
+            if(relationship_ids)relationship_ids->push_back(request_id);
+        }
+        return shared::contracts::Result::Ok();
+    }
+
+    shared::contracts::Result RemoveContact(
+        std::string_view user_id,std::string_view peer_id,
+        std::int64_t relationship_id,bool& removed) override {
+        std::lock_guard lock(mutex_);
+        removed=false;
+        if(!opened_)return shared::contracts::Result::Failure(
+            shared::contracts::ErrorCode::InvalidState,"auth store is not open");
+        if(!ValidFriendPair(user_id,peer_id)||relationship_id<=0)return shared::contracts::Result::Failure(
+            shared::contracts::ErrorCode::InvalidArgument,"invalid contact removal");
+        removed=std::erase_if(friend_requests_,[=](const FriendLink& link){
+            const auto& request=link.request;
+            return link.accepted&&request.request_id==relationship_id&&
+                ((request.sender_id==user_id&&request.recipient_id==peer_id)||
+                 (request.sender_id==peer_id&&request.recipient_id==user_id));
+        })==1;
         return shared::contracts::Result::Ok();
     }
 
@@ -575,20 +602,22 @@ public:
 
     shared::contracts::Result ListContactPage(
         std::string_view user_id,std::string_view after_id,
-        std::vector<std::string>& ids,bool& has_more) override {
+        std::vector<std::string>& ids,bool& has_more,
+        std::vector<std::int64_t>* relationship_ids) override {
         std::lock_guard lock(mutex_);
         // The caller may reuse ids.back() as the next cursor.
         const std::string id(user_id),after(after_id);
         ids.clear();
+        if(relationship_ids)relationship_ids->clear();
         has_more=false;
         if(auto r=CheckOpenLocked();!r.IsOk())return r;
         if(!ValidFriendId(id)||(!after.empty()&&!ValidFriendId(after)))return shared::contracts::Result::Failure(
             shared::contracts::ErrorCode::InvalidArgument,"invalid user ID or contact cursor");
         static constexpr const char* sql=
-            "SELECT recipient_id AS peer_id FROM luma_auth_friend_requests "
+            "SELECT recipient_id AS peer_id,request_id FROM luma_auth_friend_requests "
             "WHERE accepted AND sender_id=$1 AND recipient_id>$2 "
             "UNION ALL "
-            "SELECT sender_id AS peer_id FROM luma_auth_friend_requests "
+            "SELECT sender_id AS peer_id,request_id FROM luma_auth_friend_requests "
             "WHERE accepted AND recipient_id=$1 AND sender_id>$2 "
             "ORDER BY peer_id ASC LIMIT 101";
         const char* params[]={id.c_str(),after.c_str()};
@@ -600,7 +629,33 @@ public:
         has_more=rows>100;
         const int count=has_more?100:rows;
         ids.reserve(static_cast<std::size_t>(count));
-        for(int row=0;row<count;++row)ids.push_back(Value(result,row,0));
+        if(relationship_ids)relationship_ids->reserve(static_cast<std::size_t>(count));
+        for(int row=0;row<count;++row){
+            ids.push_back(Value(result,row,0));
+            if(relationship_ids)relationship_ids->push_back(Int64Value(result,row,1));
+        }
+        return shared::contracts::Result::Ok();
+    }
+
+    shared::contracts::Result RemoveContact(
+        std::string_view user_id,std::string_view peer_id,
+        std::int64_t relationship_id,bool& removed) override {
+        std::lock_guard lock(mutex_);
+        removed=false;
+        if(auto r=CheckOpenLocked();!r.IsOk())return r;
+        if(!ValidFriendPair(user_id,peer_id)||relationship_id<=0)return shared::contracts::Result::Failure(
+            shared::contracts::ErrorCode::InvalidArgument,"invalid contact removal");
+        static constexpr const char* sql=
+            "DELETE FROM luma_auth_friend_requests WHERE accepted AND request_id=$3 "
+            "AND ((sender_id=$1 AND recipient_id=$2) OR (sender_id=$2 AND recipient_id=$1)) "
+            "RETURNING request_id";
+        const std::string user(user_id),peer(peer_id),id=std::to_string(relationship_id);
+        const char* params[]={user.c_str(),peer.c_str(),id.c_str()};
+        PGresult* result=api_.PQexecParams(connection_,sql,3,nullptr,params,nullptr,nullptr,0);
+        if(!result)return FailureLocked("PostgreSQL contact removal failed");
+        ResultGuard guard{api_,result};
+        if(api_.PQresultStatus(result)!=PGRES_TUPLES_OK)return ResultErrorLocked(result);
+        removed=api_.PQntuples(result)==1;
         return shared::contracts::Result::Ok();
     }
 

@@ -100,13 +100,21 @@ public:
         return delegate->DecideFriendRequest(recipient,sender,id,accept,outcome);
     }
     shared::contracts::Result ListContactPage(std::string_view id,std::string_view after,
-        std::vector<std::string>& ids,bool& more)override{
+        std::vector<std::string>& ids,bool& more,std::vector<std::int64_t>* keys)override{
         if(mailbox->rejectStorage){
+            if(keys)keys->clear();
             ids.clear();
             more=false;
             return shared::contracts::Result::Failure(shared::contracts::ErrorCode::Internal,"fixture storage rejection");
         }
-        return delegate->ListContactPage(id,after,ids,more);
+        return delegate->ListContactPage(id,after,ids,more,keys);
+    }
+    shared::contracts::Result RemoveContact(std::string_view id,std::string_view peer,
+        std::int64_t key,bool& removed)override{
+        removed=false;
+        if(mailbox->rejectStorage)return shared::contracts::Result::Failure(
+            shared::contracts::ErrorCode::Internal,"fixture storage rejection");
+        return delegate->RemoveContact(id,peer,key,removed);
     }
     shared::contracts::Result LoadSecurityEvents(std::vector<AuthSecurityEventRecord>& rows)override{return delegate->LoadSecurityEvents(rows);}
     shared::contracts::Result AppendSecurityEvent(const AuthSecurityEventRecord& row)override{return delegate->AppendSecurityEvent(row);}
