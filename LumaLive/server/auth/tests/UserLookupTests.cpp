@@ -306,6 +306,19 @@ void FriendRequests(Client& a,Client& b,Client& c,RawClient& raw,std::atomic<std
     const auto contactReply=raw.Exchange({Type::ListContacts,{raw.token}});
     Require(contactReply.type==Type::Contacts&&contactReply.fields==std::vector<std::string>{"1",bid,"Bob Renamed"},
         "unexpected contact fields");
+    const auto firstPage=raw.Exchange({Type::ListContactPage,{raw.token,""}});
+    Require(firstPage.type==Type::ContactPage&&firstPage.fields==std::vector<std::string>{"1","0",bid,"Bob Renamed"},
+        "unexpected paged fields");
+    const auto end=a.ListContacts(bid);
+    Require(end.result.success&&end.contacts.empty()&&!end.has_more&&!end.legacy_limit,"cursor was not exclusive");
+    Pass("contact_page_legacy_and_exclusive");
+    RawError(raw.Exchange({Type::ListContactPage,{b.Session().token,""}}),"invalid_session");
+    RawError(raw.Exchange({Type::ListContactPage,{raw.token}}),"invalid_request");
+    RawError(raw.Exchange({Type::ListContactPage,{raw.token,"bad id"}}),"invalid_request");
+    RawError(raw.Exchange({Type::ListContactPage,{raw.token,bid,aid}}),"invalid_request");
+    Require(a.ListContacts("bad|id").result.code=="invalid_request"&&a.IsAuthenticated(),
+        "bad cursor must not be sent");
+    Pass("contact_page_invalid_session_and_cursor");
     denied(a,bid,"already_friends");
     denied(b,aid,"already_friends");
     Pass("decision_mutual_contacts_no_duplicate");

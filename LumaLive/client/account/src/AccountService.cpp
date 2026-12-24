@@ -374,29 +374,40 @@ public:
         return{true,"friend request processed"};
     }
 
-    ContactsResult ListContacts()override{
+    ContactsResult ListContacts(std::string_view after)override{
         std::lock_guard lock(mutex_);
         if(!AuthenticatedLocked())return{{false,"not authenticated","invalid_session"},{}};
-        if(!Send({Type::ListContacts,{session_.token}}))return{{false,"send failed"},{}};
+        if(!after.empty()&&!contracts::auth::wire::valid_lookup_user_id(after))
+            return{{false,"invalid contact cursor","invalid_request"},{}};
+        if(!Send({Type::ListContactPage,{session_.token,std::string(after)}}))return{{false,"send failed"},{}};
         Packet reply;
-        auto result=ReceiveFriendReplyLocked(reply,Type::Contacts);
+        auto result=ReceiveFriendReplyLocked(reply,Type::ContactPage);
+        // A legacy list is only meaningful on the first page. Never silently restart a continuation.
+        const bool legacy=after.empty()&&!result.success&&result.code=="unsupported";
+        if(legacy){
+            if(!Send({Type::ListContacts,{session_.token}}))return{{false,"send failed"},{}};
+            result=ReceiveFriendReplyLocked(reply,Type::Contacts);
+        }
         if(!result.success)return{std::move(result),{}};
         const auto& fields=reply.fields;
+        const std::size_t header=legacy?1:2;
         std::size_t count{};
-        if(fields.empty()||!ParseFriendNumber(fields[0],count)||count>100||fields.size()!=1+2*count)
+        if(fields.size()<header||!ParseFriendNumber(fields[0],count)||count>100||fields.size()!=header+2*count)
+            return{InvalidFriendResponseLocked(),{}};
+        if(!legacy&&fields[1]!="0"&&(fields[1]!="1"||count!=100))
             return{InvalidFriendResponseLocked(),{}};
         std::vector<contracts::auth::PublicUserProfile> contacts;
         contacts.reserve(count);
         for(std::size_t i=0;i<count;++i){
-            const auto& id=fields[1+2*i];
-            const auto& name=fields[2+2*i];
-            if(!contracts::auth::wire::valid_lookup_user_id(id)||id==session_.user.user_id||
+            const auto& id=fields[header+2*i];
+            const auto& name=fields[header+2*i+1];
+            if(!contracts::auth::wire::valid_lookup_user_id(id)||id==session_.user.user_id||id<=after||
                !contracts::auth::wire::valid_lookup_display_name(name)||
                (!contacts.empty()&&contacts.back().user_id>=id))
                 return{InvalidFriendResponseLocked(),{}};
             contacts.push_back({id,name});
         }
-        return{{true,"contacts loaded"},std::move(contacts)};
+        return{{true,"contacts loaded"},std::move(contacts),!legacy&&fields[1]=="1",legacy&&count==100};
     }
 
 private:

@@ -115,8 +115,15 @@ void Exercise(const char* name,Type operation,std::string response,Check check){
         Require(socket.Read(deadline).type==Type::PhoneLogin,"expected synthetic login");
         socket.Write(encode({Type::LoginOk,{"test-access","test-refresh","sid","device","Test",
             "me","fixture","fixture@example.invalid","Me","4102444800","4102444800"}}),deadline);
-        const auto request=socket.Read(deadline);
+        auto request=socket.Read(deadline);
+        if(operation==Type::ListContacts){
+            Require(request.type==Type::ListContactPage&&request.fields==Fields{"test-access",""},
+                "expected initial page before legacy fallback");
+            socket.Write(encode({Type::Error,{"unsupported","old server"}}),deadline);
+            request=socket.Read(deadline);
+        }
         const Fields expected=operation==Send?Fields{"test-access","target"}:
+            operation==Type::ListContactPage?Fields{"test-access","cursor"}:
             operation==Type::DecideFriendRequest?Fields{"test-access","target","7","accept"}:Fields{"test-access"};
         Require(request.type==operation&&request.fields==expected,"unexpected request fields");
         socket.Write(response+"\n",deadline);
@@ -141,9 +148,9 @@ void Reject(const char* name,Type operation,const std::string& response){
             Require(sent.status.empty(),"returned an untrusted status");result=sent.result;
         }else if(operation==Type::DecideFriendRequest){
             result=client.DecideFriendRequest("target",7,true);
-        }else if(operation==Type::ListContacts){
-            const auto list=client.ListContacts();
-            Require(list.contacts.empty(),"returned partial contacts");result=list.result;
+        }else if(operation==Type::ListContacts||operation==Type::ListContactPage){
+            const auto list=client.ListContacts(operation==Type::ListContactPage?"cursor":"");
+            Require(list.contacts.empty()&&!list.has_more&&!list.legacy_limit,"returned partial contacts");result=list.result;
         }else{
             const auto inbox=operation==Inbox?client.ListIncomingFriendRequests():client.ListPendingFriendRequests();
             Require(inbox.requests.empty(),"returned partial inbox");result=inbox.result;
@@ -164,6 +171,25 @@ void Controls(){
             client.Stop();
         });
     }
+    std::string full;
+    for(int i=100;i<200;++i)full+="|peer-"+std::to_string(i)+"|Name";
+    Exercise("legacy-full-list",Type::ListContacts,"67|100"+full,[](IAccountService& client){
+        const auto list=client.ListContacts();
+        Require(list.result.success&&list.contacts.size()==100&&!list.has_more&&list.legacy_limit,
+            "old server truncation warning missing");
+        client.Stop();
+    });
+    Exercise("full-page",Type::ListContactPage,"69|100|1"+full,[](IAccountService& client){
+        const auto list=client.ListContacts("cursor");
+        Require(list.result.success&&list.has_more&&!list.legacy_limit&&list.contacts.size()==100,"full page");
+        client.Stop();
+    });
+    Exercise("never-restart-continuation",Type::ListContactPage,"12|unsupported|old server",[](IAccountService& client){
+        const auto list=client.ListContacts("cursor");
+        Require(!list.result.success&&list.result.code=="unsupported"&&list.contacts.empty()&&client.IsAuthenticated(),
+            "legacy continuation fallback");
+        client.Stop();
+    });
     Exercise("empty",Inbox,"61|0",[](IAccountService& client){
         const auto inbox=client.ListIncomingFriendRequests();
         Require(inbox.result.success&&inbox.requests.empty()&&client.IsAuthenticated(),"empty inbox");
@@ -204,6 +230,16 @@ int main(){
         Reject("contacts-duplicate",Type::ListContacts,"67|2|a|A|a|A");
         Reject("contacts-unordered",Type::ListContacts,"67|2|b|B|a|A");
         Reject("contacts-limit",Type::ListContacts,"67|101");
+        Reject("page-before-cursor",Type::ListContactPage,"69|1|0|aa|Name");
+        Reject("page-repeated-cursor",Type::ListContactPage,"69|1|0|cursor|Name");
+        Reject("page-missing-flag",Type::ListContactPage,"69|0");
+        Reject("page-bad-flag",Type::ListContactPage,"69|0|01");
+        Reject("page-short-more",Type::ListContactPage,"69|1|1|peer|Name");
+        Reject("page-reversed",Type::ListContactPage,"69|2|0|y|Name|x|Name");
+        Reject("page-duplicate",Type::ListContactPage,"69|2|0|x|Name|x|Copy");
+        Reject("page-too-many",Type::ListContactPage,"69|101|0");
+        Reject("page-extra-fields",Type::ListContactPage,"69|1|0|id|Name|private@example.invalid");
+        Reject("page-unrequested-downgrade",Type::ListContactPage,"67|0");
         Reject("wrong-target",Send,"59|other|created");
         Reject("unknown-status",Send,"59|target|accepted");
         Reject("missing-status",Send,"59|target");

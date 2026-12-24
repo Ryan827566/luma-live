@@ -944,12 +944,13 @@ private:
         if(actor==users_.end())return {Type::Error,{"invalid_session","account no longer exists"}};
         const bool sending=p.type==Type::SendFriendRequest;
         const bool deciding=p.type==Type::DecideFriendRequest;
-        const bool contacts=p.type==Type::ListContacts;
+        const bool paging=p.type==Type::ListContactPage;
+        const bool contacts=paging||p.type==Type::ListContacts;
         const bool include_id=p.type==Type::ListPendingFriendRequests;
         const auto prefix=sending?"friend-send|":deciding?"friend-decide|":contacts?"contacts|":"friend-inbox|";
         if(TooManyActorRequests(prefix+user_id,sending?10u:30u))
             return {Type::Error,{"rate_limited","too many friend requests"}};
-        if(p.fields.size()!=(sending?2u:deciding?4u:1u))
+        if(p.fields.size()!=((sending||paging)?2u:deciding?4u:1u))
             return {Type::Error,{"invalid_request","invalid friend request fields"}};
         if(!auth_store_)return failed();
 
@@ -997,19 +998,25 @@ private:
             }
 
             if(contacts){
+                const std::string_view after=paging?std::string_view(p.fields[1]):std::string_view{};
+                if(!after.empty()&&!valid_lookup_user_id(after))
+                    return {Type::Error,{"invalid_request","invalid contact cursor"}};
                 std::vector<std::string> ids;
-                if(!auth_store_->ListContactIds(user_id,ids).IsOk()||ids.size()>100)return failed();
+                bool more{};
+                if(!auth_store_->ListContactPage(user_id,after,ids,more).IsOk()||
+                   ids.size()>100||(more&&ids.size()!=100))return failed();
                 std::vector<std::string> fields{std::to_string(ids.size())};
+                if(paging)fields.push_back(more?"1":"0");
                 for(std::size_t i=0;i<ids.size();++i){
                     const auto& id=ids[i];
-                    if(!valid_lookup_user_id(id)||id==user_id||(i&&ids[i-1]>=id))return failed();
+                    if(!valid_lookup_user_id(id)||id==user_id||id<=after||(i&&ids[i-1]>=id))return failed();
                     const auto peer=users_.find(id);
                     if(peer==users_.end())return failed();
                     const auto& name=peer->second.display_name;
                     fields.push_back(id);
                     fields.push_back(valid_lookup_display_name(name)?name:std::string{});
                 }
-                return {Type::Contacts,std::move(fields)};
+                return {paging?Type::ContactPage:Type::Contacts,std::move(fields)};
             }
 
             std::vector<FriendRequestRecord> requests;
@@ -1429,7 +1436,8 @@ private:
         case Type::ListIncomingFriendRequests:
         case Type::ListPendingFriendRequests:
         case Type::DecideFriendRequest:
-        case Type::ListContacts: {
+        case Type::ListContacts:
+        case Type::ListContactPage: {
             if(p.fields.empty()||p.fields[0]!=c.token){bad("invalid_session","invalid session");return;}
             const auto user_id=require_session();
             if(user_id.empty()){bad("invalid_session","session expired or invalid");return;}
