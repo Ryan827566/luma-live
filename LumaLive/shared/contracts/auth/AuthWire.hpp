@@ -34,7 +34,12 @@ enum class Type : unsigned char {
     // Only the target ID is supplied by the sender. Inbox ownership always
     // comes from the connection's authenticated session.
     SendFriendRequest=58, FriendRequestSent=59,
-    ListIncomingFriendRequests=60, IncomingFriendRequests=61
+    ListIncomingFriendRequests=60, IncomingFriendRequests=61,
+    // Keep 60/61 unchanged for existing clients. Decisions require a specific
+    // stored request, even when the same sender reapplies in the same second.
+    ListPendingFriendRequests=62, PendingFriendRequests=63,
+    DecideFriendRequest=64, FriendRequestDecided=65,
+    ListContacts=66, Contacts=67
 };
 
 struct Packet {
@@ -84,7 +89,8 @@ inline Packet decode_line(std::string_view s) {
     Packet p{static_cast<Type>(n),{}};
     // Lookup and friend request validators must see the original bytes. In particular, an invalid
     // target counts against the actor's budget and cannot match another ID.
-    if(p.type!=Type::FindUserById&&p.type!=Type::UserFound&&
+    if(p.type!=Type::ListPendingFriendRequests&&p.type!=Type::DecideFriendRequest&&p.type!=Type::ListContacts&&
+       p.type!=Type::FindUserById&&p.type!=Type::UserFound&&
        p.type!=Type::SendFriendRequest&&p.type!=Type::ListIncomingFriendRequests&&
        s.find_first_of("\r\n")!=std::string_view::npos)
         throw std::invalid_argument("invalid line break in packet");

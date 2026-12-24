@@ -251,6 +251,72 @@ void FriendRequests(Client& a,Client& b,Client& c,RawClient& raw,std::atomic<std
     sent(a,bid,"already_pending");
     Require(inbox(a).size()==1,"inbox rate window did not reset");
     Pass("friend_budgets_per_actor_per_operation");
+
+    // Same server second for both sends: the action key must not be a timestamp.
+    epoch.fetch_add(60);
+    const auto pending=b.ListPendingFriendRequests();
+    Require(pending.result.success&&pending.requests.size()==2,"pending request count");
+    const auto old=pending.requests[1].request_id;
+    Require(old>0&&pending.requests[1].sender.user_id==aid&&
+        old!=pending.requests[0].request_id&&inbox(b)[1].request_id==0,"legacy and actionable inbox mismatch");
+    const auto oldKey=std::to_string(old);
+    const auto pendingReply=raw.Exchange({Type::ListPendingFriendRequests,{raw.token}});
+    Require(pendingReply.type==Type::PendingFriendRequests&&pendingReply.fields.size()==5&&
+        pendingReply.fields[0]=="1"&&pendingReply.fields[1]==cid&&pendingReply.fields[2]=="Carol Lookup",
+        "unexpected pending fields");
+    Pass("decision_versioned_inbox");
+    RawError(raw.Exchange({Type::DecideFriendRequest,{b.Session().token,aid,oldKey,"accept"}}),"invalid_session");
+    RawError(raw.Exchange({Type::DecideFriendRequest,{raw.token,bid,oldKey,"accept"}}),"request_not_found");
+    RawError(raw.Exchange({Type::DecideFriendRequest,{raw.token,cid,"0"+oldKey,"accept"}}),"invalid_request");
+    RawError(raw.Exchange({Type::DecideFriendRequest,{raw.token,cid,oldKey,"approve"}}),"invalid_request");
+    RawError(raw.Exchange({Type::ListContacts,{raw.token,bid}}),"invalid_request");
+    RawError(raw.Exchange({Type::ListContacts,{b.Session().token}}),"invalid_session");
+    Require(c.DecideFriendRequest(aid,old,true).code=="request_not_found"&&inbox(b).size()==2,
+            "unrelated actor could decide");
+    Pass("decision_rejects_wrong_actor_and_bad_fields");
+
+    const auto contacts=[](Client& client){
+        auto result=client.ListContacts();
+        Require(result.result.success,"contacts failed");
+        return result.contacts;
+    };
+    Require(b.DecideFriendRequest(aid,old,false).success&&inbox(b).size()==1&&
+        contacts(a).empty()&&contacts(b).empty(),"rejection made contacts");
+    sent(a,bid,"created");
+    const auto findA=[&](){
+        const auto list=b.ListPendingFriendRequests();
+        Require(list.result.success&&list.requests.size()==2,"missing reapplication");
+        for(const auto& r:list.requests)if(r.sender.user_id==aid)return r.request_id;
+        throw std::runtime_error("wrong sender after retry");
+    };
+    const auto retry=findA();
+    Require(b.DecideFriendRequest(aid,retry,false).success,"reject retry");
+    sent(a,bid,"created");
+    const auto current=findA();
+    Require(current!=retry&&current!=old&&b.DecideFriendRequest(aid,retry,true).code=="request_not_found"&&
+        findA()==current,"stale same-second action accepted");
+    Pass("decision_reject_and_same_second_retry");
+
+    Require(b.DecideFriendRequest(aid,current,true).success,"accept failed");
+    Require(b.DecideFriendRequest(aid,current,false).code=="request_not_found","accepted twice");
+    const auto left=contacts(a),right=contacts(b);
+    Require(left.size()==1&&left[0].user_id==bid&&left[0].display_name=="Bob Renamed"&&
+            right.size()==1&&right[0].user_id==aid&&right[0].display_name=="Alice Lookup"&&
+            contacts(c).empty()&&inbox(b).size()==1,"not mutual or isolated");
+    const auto contactReply=raw.Exchange({Type::ListContacts,{raw.token}});
+    Require(contactReply.type==Type::Contacts&&contactReply.fields==std::vector<std::string>{"1",bid,"Bob Renamed"},
+        "unexpected contact fields");
+    denied(a,bid,"already_friends");
+    denied(b,aid,"already_friends");
+    Pass("decision_mutual_contacts_no_duplicate");
+
+    const auto otherId=pendingReply.fields[4];
+    const auto decision=raw.Exchange({Type::DecideFriendRequest,{raw.token,cid,otherId,"reject"}});
+    Require(decision.type==Type::FriendRequestDecided&&
+        decision.fields==std::vector<std::string>{cid,otherId,"rejected"}&&inbox(a).empty(),
+        "unexpected decision fields");
+    RawError(raw.Exchange({Type::DecideFriendRequest,{raw.token,cid,otherId,"accept"}}),"request_not_found");
+    Pass("decision_ack_and_replay");
 }
 std::unique_ptr<Client> Account(std::uint16_t port,const std::string& name,const std::string& display){
     auto client=luma::client::account::CreateAccountService();
@@ -349,6 +415,9 @@ int main(){
         epoch.fetch_add(59);RawError(raw.Lookup(bid),"rate_limited");Pass("window_59_seconds");
         epoch.fetch_add(1);RawFound(raw.Lookup(bid),bid,"Bob Renamed");Pass("window_60_seconds_resets");
         Require(b->DeleteAccount().success,"target deletion failed");
+        const auto afterDelete=a->ListContacts();
+        Require(afterDelete.result.success&&afterDelete.contacts.empty(),"deleted contact remained");
+        Pass("contacts_deleted_peer_cleared");
         Error(*a,bid,"user_not_found");RawError(raw.Lookup(bid),"user_not_found");Pass("deleted_target_missing");
         const auto deleted=a->SendFriendRequest(bid);
         Require(!deleted.result.success&&deleted.result.code=="user_not_found","deleted friend target accepted");
@@ -357,6 +426,10 @@ int main(){
         RawError(raw.Exchange({Type::SendFriendRequest,{raw.token,cid}}),"invalid_session");
         RawError(raw.Exchange({Type::ListIncomingFriendRequests,{raw.token}}),"invalid_session");
         Pass("friend_revoked_session");
+        RawError(raw.Exchange({Type::ListPendingFriendRequests,{raw.token}}),"invalid_session");
+        RawError(raw.Exchange({Type::ListContacts,{raw.token}}),"invalid_session");
+        RawError(raw.Exchange({Type::DecideFriendRequest,{raw.token,cid,"1","accept"}}),"invalid_session");
+        Pass("decision_revoked_session");
         Found(*a,cid,"Carol Lookup");Pass("revoking_connection_stays_valid");
         Require(a->Logout().success,"actor logout failed");
         const auto signed_out=a->FindUserById(cid);

@@ -116,7 +116,8 @@ void Exercise(const char* name,Type operation,std::string response,Check check){
         socket.Write(encode({Type::LoginOk,{"test-access","test-refresh","sid","device","Test",
             "me","fixture","fixture@example.invalid","Me","4102444800","4102444800"}}),deadline);
         const auto request=socket.Read(deadline);
-        const Fields expected=operation==Send?Fields{"test-access","target"}:Fields{"test-access"};
+        const Fields expected=operation==Send?Fields{"test-access","target"}:
+            operation==Type::DecideFriendRequest?Fields{"test-access","target","7","accept"}:Fields{"test-access"};
         Require(request.type==operation&&request.fields==expected,"unexpected request fields");
         socket.Write(response+"\n",deadline);
         socket.Wait(deadline);
@@ -138,8 +139,13 @@ void Reject(const char* name,Type operation,const std::string& response){
         if(operation==Send){
             const auto sent=client.SendFriendRequest("target");
             Require(sent.status.empty(),"returned an untrusted status");result=sent.result;
+        }else if(operation==Type::DecideFriendRequest){
+            result=client.DecideFriendRequest("target",7,true);
+        }else if(operation==Type::ListContacts){
+            const auto list=client.ListContacts();
+            Require(list.contacts.empty(),"returned partial contacts");result=list.result;
         }else{
-            const auto inbox=client.ListIncomingFriendRequests();
+            const auto inbox=operation==Inbox?client.ListIncomingFriendRequests():client.ListPendingFriendRequests();
             Require(inbox.requests.empty(),"returned partial inbox");result=inbox.result;
         }
         Require(!result.success&&result.code=="invalid_response","expected invalid_response");
@@ -185,6 +191,19 @@ int main(){
         Require(setenv("LUMALIVE_AUTH_ENV","test",1)==0&&unsetenv("LUMALIVE_AUTH_TLS_CA_FILE")==0,"test mode");
 #endif
         Controls();
+        Reject("missing-key",Type::ListPendingFriendRequests,"63|1|a|A|33");
+        Reject("zero-key",Type::ListPendingFriendRequests,"63|1|a|A|33|0");
+        Reject("duplicate-key",Type::ListPendingFriendRequests,"63|2|a|A|33|1|b|B|32|1");
+        Reject("overflow-key",Type::ListPendingFriendRequests,"63|1|a|A|33|9223372036854775808");
+        Reject("unsolicited-inbox-downgrade",Type::ListPendingFriendRequests,"61|0");
+        Reject("wrong-decision",Type::DecideFriendRequest,"65|target|7|rejected");
+        Reject("wrong-key",Type::DecideFriendRequest,"65|target|8|accepted");
+        Reject("wrong-peer",Type::DecideFriendRequest,"65|other|7|accepted");
+        Reject("contacts-private",Type::ListContacts,"67|1|id|Name|private@example.invalid");
+        Reject("contacts-self",Type::ListContacts,"67|1|me|Me");
+        Reject("contacts-duplicate",Type::ListContacts,"67|2|a|A|a|A");
+        Reject("contacts-unordered",Type::ListContacts,"67|2|b|B|a|A");
+        Reject("contacts-limit",Type::ListContacts,"67|101");
         Reject("wrong-target",Send,"59|other|created");
         Reject("unknown-status",Send,"59|target|accepted");
         Reject("missing-status",Send,"59|target");

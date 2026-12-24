@@ -345,23 +345,81 @@ public:
 
     IncomingFriendRequestsResult ListIncomingFriendRequests()override{
         std::lock_guard lock(mutex_);
-        if(!AuthenticatedLocked())return{{false,"not authenticated","invalid_session"},{}};
-        if(!Send({Type::ListIncomingFriendRequests,{session_.token}}))
-            return{{false,"send failed"},{}};
+        return ReadInboxLocked(false);
+    }
+
+    IncomingFriendRequestsResult ListPendingFriendRequests()override{
+        std::lock_guard lock(mutex_);
+        auto result=ReadInboxLocked(true);
+        // The previous server knows only the read-only inbox. Never infer
+        // a request ID from a timestamp or retry an action without one.
+        if(!result.result.success&&result.result.code=="unsupported")return ReadInboxLocked(false);
+        return result;
+    }
+
+    OperationResult DecideFriendRequest(std::string sender_id,std::int64_t request_id,bool accept)override{
+        std::lock_guard lock(mutex_);
+        if(!AuthenticatedLocked())return{false,"not authenticated","invalid_session"};
+        if(!contracts::auth::wire::valid_lookup_user_id(sender_id)||
+           sender_id==session_.user.user_id||request_id<=0)
+            return{false,"invalid friend request","invalid_request"};
+        const auto key=std::to_string(request_id);
+        if(!Send({Type::DecideFriendRequest,{session_.token,sender_id,key,accept?"accept":"reject"}}))
+            return{false,"send failed"};
         Packet reply;
-        auto result=ReceiveFriendReplyLocked(reply,Type::IncomingFriendRequests);
+        auto result=ReceiveFriendReplyLocked(reply,Type::FriendRequestDecided);
+        if(!result.success)return result;
+        if(reply.fields.size()!=3||reply.fields[0]!=sender_id||reply.fields[1]!=key||
+           reply.fields[2]!=(accept?"accepted":"rejected"))return InvalidFriendResponseLocked();
+        return{true,"friend request processed"};
+    }
+
+    ContactsResult ListContacts()override{
+        std::lock_guard lock(mutex_);
+        if(!AuthenticatedLocked())return{{false,"not authenticated","invalid_session"},{}};
+        if(!Send({Type::ListContacts,{session_.token}}))return{{false,"send failed"},{}};
+        Packet reply;
+        auto result=ReceiveFriendReplyLocked(reply,Type::Contacts);
         if(!result.success)return{std::move(result),{}};
         const auto& fields=reply.fields;
         std::size_t count{};
-        if(fields.empty()||!ParseFriendNumber(fields[0],count)||count>100||fields.size()!=1+3*count)
+        if(fields.empty()||!ParseFriendNumber(fields[0],count)||count>100||fields.size()!=1+2*count)
+            return{InvalidFriendResponseLocked(),{}};
+        std::vector<contracts::auth::PublicUserProfile> contacts;
+        contacts.reserve(count);
+        for(std::size_t i=0;i<count;++i){
+            const auto& id=fields[1+2*i];
+            const auto& name=fields[2+2*i];
+            if(!contracts::auth::wire::valid_lookup_user_id(id)||id==session_.user.user_id||
+               !contracts::auth::wire::valid_lookup_display_name(name)||
+               (!contacts.empty()&&contacts.back().user_id>=id))
+                return{InvalidFriendResponseLocked(),{}};
+            contacts.push_back({id,name});
+        }
+        return{{true,"contacts loaded"},std::move(contacts)};
+    }
+
+private:
+    IncomingFriendRequestsResult ReadInboxLocked(bool with_request_ids){
+        if(!AuthenticatedLocked())return{{false,"not authenticated","invalid_session"},{}};
+        if(!Send({with_request_ids?Type::ListPendingFriendRequests:Type::ListIncomingFriendRequests,{session_.token}}))
+            return{{false,"send failed"},{}};
+        Packet reply;
+        auto result=ReceiveFriendReplyLocked(reply,with_request_ids?Type::PendingFriendRequests:Type::IncomingFriendRequests);
+        if(!result.success)return{std::move(result),{}};
+        const auto& fields=reply.fields;
+        std::size_t count{};
+        const std::size_t width=with_request_ids?4:3;
+        if(fields.empty()||!ParseFriendNumber(fields[0],count)||count>100||fields.size()!=1+width*count)
             return{InvalidFriendResponseLocked(),{}};
 
         // Validate the entire snapshot before exposing any rows to the caller.
         std::vector<IncomingFriendRequest> requests;
         requests.reserve(count);
         std::unordered_set<std::string_view> senders;
+        std::unordered_set<std::int64_t> request_ids;
         for(std::size_t i=0;i<count;++i){
-            const auto base=1+3*i;
+            const auto base=1+width*i;
             const auto& id=fields[base];
             const auto& name=fields[base+1];
             std::int64_t created{};
@@ -375,11 +433,15 @@ public:
                    (created==previous.created_at_epoch_seconds&&id<=previous.sender.user_id))
                     return{InvalidFriendResponseLocked(),{}};
             }
-            requests.push_back({{id,name},created});
+            std::int64_t key{};
+            if(with_request_ids&&(!ParseFriendNumber(fields[base+3],key)||key<=0||!request_ids.insert(key).second))
+                return{InvalidFriendResponseLocked(),{}};
+            requests.push_back({{id,name},created,key});
         }
         return{{true,"incoming friend requests loaded"},std::move(requests)};
     }
 
+public:
     OperationResult GetProfile()override{
         std::lock_guard lock(mutex_);
         if(!running_||session_.token.empty())return{false,"not authenticated"};

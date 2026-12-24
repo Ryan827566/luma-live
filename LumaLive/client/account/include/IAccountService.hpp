@@ -29,11 +29,17 @@ struct FriendRequestResult {
 struct IncomingFriendRequest {
     contracts::auth::PublicUserProfile sender;
     std::int64_t created_at_epoch_seconds{};
+    std::int64_t request_id{}; // Zero on the legacy, read-only listing.
 };
 
 struct IncomingFriendRequestsResult {
     OperationResult result;
     std::vector<IncomingFriendRequest> requests;
+};
+
+struct ContactsResult {
+    OperationResult result;
+    std::vector<contracts::auth::PublicUserProfile> contacts;
 };
 
 class IAccountService {
@@ -59,6 +65,9 @@ public:
     virtual UserLookupResult FindUserById(std::string user_id) = 0;
     virtual FriendRequestResult SendFriendRequest(std::string user_id) = 0;
     virtual IncomingFriendRequestsResult ListIncomingFriendRequests() = 0;
+    virtual IncomingFriendRequestsResult ListPendingFriendRequests() = 0;
+    virtual OperationResult DecideFriendRequest(std::string sender_id, std::int64_t request_id, bool accept) = 0;
+    virtual ContactsResult ListContacts() = 0;
     virtual OperationResult UpdateProfile(std::string username,std::string email,std::string display_name,std::string avatar_url) = 0;
     virtual OperationResult DeleteAccount() = 0;
 

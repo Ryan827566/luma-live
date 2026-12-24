@@ -1,4 +1,5 @@
 #include "IAuthService.hpp"
+#include <charconv>
 #include "IAuthStore.hpp"
 #include "ISmsProvider.hpp"
 #include "IEmailProvider.hpp"
@@ -942,9 +943,13 @@ private:
         const auto actor=users_.find(user_id);
         if(actor==users_.end())return {Type::Error,{"invalid_session","account no longer exists"}};
         const bool sending=p.type==Type::SendFriendRequest;
-        if(TooManyActorRequests((sending?"friend-send|":"friend-inbox|")+user_id,sending?10u:30u))
+        const bool deciding=p.type==Type::DecideFriendRequest;
+        const bool contacts=p.type==Type::ListContacts;
+        const bool include_id=p.type==Type::ListPendingFriendRequests;
+        const auto prefix=sending?"friend-send|":deciding?"friend-decide|":contacts?"contacts|":"friend-inbox|";
+        if(TooManyActorRequests(prefix+user_id,sending?10u:30u))
             return {Type::Error,{"rate_limited","too many friend requests"}};
-        if(p.fields.size()!=(sending?2u:1u))
+        if(p.fields.size()!=(sending?2u:deciding?4u:1u))
             return {Type::Error,{"invalid_request","invalid friend request fields"}};
         if(!auth_store_)return failed();
 
@@ -964,16 +969,54 @@ private:
                     return {Type::FriendRequestSent,{target,"already_pending"}};
                 case FriendRequestOutcome::IncomingPending:
                     return {Type::FriendRequestSent,{target,"incoming_pending"}};
+                case FriendRequestOutcome::AlreadyFriends:
+                    return {Type::Error,{"already_friends","already in contacts"}};
                 case FriendRequestOutcome::UserNotFound:
                     return {Type::Error,{"user_not_found","user was not found"}};
                 }
                 return failed();
             }
 
+            if(deciding){
+                const auto& sender=p.fields[1];
+                const auto& key=p.fields[2];
+                const auto& decision=p.fields[3];
+                std::int64_t id{};
+                const auto end=key.data()+key.size();
+                const auto parsed=std::from_chars(key.data(),end,id);
+                if(!valid_lookup_user_id(sender)||sender==user_id||key.empty()||key.front()=='0'||
+                   parsed.ec!=std::errc{}||parsed.ptr!=end||id<=0||(decision!="accept"&&decision!="reject"))
+                    return {Type::Error,{"invalid_request","invalid friend decision"}};
+                const bool accept=decision=="accept";
+                FriendDecisionOutcome outcome{};
+                if(!auth_store_->DecideFriendRequest(user_id,sender,id,accept,outcome).IsOk())return failed();
+                if(outcome==FriendDecisionOutcome::NotFound)
+                    return {Type::Error,{"request_not_found","friend request no longer pending"}};
+                if(outcome!=(accept?FriendDecisionOutcome::Accepted:FriendDecisionOutcome::Rejected))return failed();
+                return {Type::FriendRequestDecided,{sender,key,accept?"accepted":"rejected"}};
+            }
+
+            if(contacts){
+                std::vector<std::string> ids;
+                if(!auth_store_->ListContactIds(user_id,ids).IsOk()||ids.size()>100)return failed();
+                std::vector<std::string> fields{std::to_string(ids.size())};
+                for(std::size_t i=0;i<ids.size();++i){
+                    const auto& id=ids[i];
+                    if(!valid_lookup_user_id(id)||id==user_id||(i&&ids[i-1]>=id))return failed();
+                    const auto peer=users_.find(id);
+                    if(peer==users_.end())return failed();
+                    const auto& name=peer->second.display_name;
+                    fields.push_back(id);
+                    fields.push_back(valid_lookup_display_name(name)?name:std::string{});
+                }
+                return {Type::Contacts,std::move(fields)};
+            }
+
             std::vector<FriendRequestRecord> requests;
             if(!auth_store_->ListIncomingFriendRequests(user_id,requests).IsOk()||requests.size()>100)return failed();
             std::vector<std::string> fields{std::to_string(requests.size())};
             std::unordered_set<std::string_view> senders;
+            std::unordered_set<std::int64_t> request_ids;
             const FriendRequestRecord* previous=nullptr;
             for(const auto& request:requests){
                 const auto& id=request.sender_id;
@@ -990,9 +1033,13 @@ private:
                 fields.push_back(id);
                 fields.push_back(valid_lookup_display_name(name)?name:std::string{});
                 fields.push_back(std::to_string(request.created_at_epoch_seconds));
+                if(include_id){
+                    if(request.request_id<=0||!request_ids.insert(request.request_id).second)return failed();
+                    fields.push_back(std::to_string(request.request_id));
+                }
                 previous=&request;
             }
-            return {Type::IncomingFriendRequests,std::move(fields)};
+            return {include_id?Type::PendingFriendRequests:Type::IncomingFriendRequests,std::move(fields)};
         }catch(const std::exception&){
             // Store diagnostics may contain private data. Never echo them on the wire.
             return failed();
@@ -1379,7 +1426,10 @@ private:
         }
 
         case Type::SendFriendRequest:
-        case Type::ListIncomingFriendRequests: {
+        case Type::ListIncomingFriendRequests:
+        case Type::ListPendingFriendRequests:
+        case Type::DecideFriendRequest:
+        case Type::ListContacts: {
             if(p.fields.empty()||p.fields[0]!=c.token){bad("invalid_session","invalid session");return;}
             const auto user_id=require_session();
             if(user_id.empty()){bad("invalid_session","session expired or invalid");return;}
@@ -2216,6 +2266,9 @@ private:
         case Type::UserFound:
         case Type::FriendRequestSent:
         case Type::IncomingFriendRequests:
+        case Type::PendingFriendRequests:
+        case Type::FriendRequestDecided:
+        case Type::Contacts:
         case Type::UpdateProfileOk:
         case Type::DeleteAccountOk:
         case Type::EmailVerificationIssued:
