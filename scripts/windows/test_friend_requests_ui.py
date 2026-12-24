@@ -1,4 +1,4 @@
-"""Exercise real Win32 friend requests on a private loopback fixture (Windows, Python 3.12+)."""
+"""Exercise real Win32 friend requests and contacts on a private loopback fixture (Windows, Python 3.12+)."""
 import argparse
 import ctypes
 from datetime import datetime, timezone
@@ -31,6 +31,11 @@ EXPECTED = (
     'request_sent', 'duplicate_pending', 'sender_inbox_empty', 'sender_logout',
     'recipient_login', 'one_incoming_public_only', 'navigation_clears_inbox',
     'reverse_request_pending', 'recipient_logout', 'sender_relogin_empty', 'final_logout',
+    'recipient_contacts_empty', 'decision_requires_selection', 'navigation_clears_selection',
+    'decision_storage_error_preserves_request', 'reject_clears_inbox', 'rejected_pair_not_contacts',
+    'sender_can_reapply', 'accept_new_request', 'recipient_contact_public_only',
+    'navigation_clears_contacts', 'recipient_already_friends', 'recipient_contacts_logout',
+    'sender_contact_public_only', 'sender_already_friends', 'sender_contacts_logout',
 )
 
 
@@ -52,6 +57,7 @@ def exercise(process, server, sender, recipient, report, stage, passed):
     window = ui.wait(find)
     panel = ui.wait(lambda: ui.u.FindWindowExW(window, None, 'LumaAccountPage', None))
     assert ui.owned(window) and ui.owned(panel)
+
     def control(i):
         return ui.u.GetDlgItem(panel, i)
 
@@ -64,16 +70,18 @@ def exercise(process, server, sender, recipient, report, stage, passed):
     def read(i):
         return ui.text(control(i))
 
-    ui.wait(lambda: all(ui.owned(control(i)) for i in (2100, 2120, 2121, 2160, 2161, 2163, 2164, 2165)))
+    request_list, accept, reject = 2178, 2179, 2180
+    controls = (2100, 2120, 2121, 2160, 2161, 2163, 2164, 2165, request_list, accept, reject)
+    ui.wait(lambda: all(ui.owned(control(i)) for i in controls))
 
     def click(button):
         assert enabled(button) and (visible(button) or not ui.u.IsWindowVisible(window))
         ui.message(panel, 0x111, button, control(button))  # WM_COMMAND / BN_CLICKED
 
-    def select(index):
-        assert visible(2165) and enabled(2165)
-        assert ui.message(control(2165), 0x14E, index) == index  # CB_SETCURSEL
-        ui.message(panel, 0x111, (1 << 16) | 2165, control(2165))  # CBN_SELCHANGE
+    def select(index, combo=2165):
+        assert visible(combo) and enabled(combo)
+        assert ui.message(control(combo), 0x14E, index) == index  # CB_SETCURSEL
+        ui.message(panel, 0x111, (1 << 16) | combo, control(combo))  # CBN_SELCHANGE
 
     def done(notice):
         ui.wait(lambda: enabled(2160) and notice in read(2163))
@@ -98,8 +106,10 @@ def exercise(process, server, sender, recipient, report, stage, passed):
 
     def no_accounts():
         values = (sender, recipient, *SENDER, *RECIPIENT, PASSWORD)
-        shown = read(2164) + read(2163)
+        shown = read(2164) + read(2163) + read(request_list)
         assert not any(value in shown for value in values), 'Stale account information'
+        assert ui.message(control(request_list), 0x146) == 0  # CB_GETCOUNT
+        assert all(not visible(i) or not enabled(i) for i in (accept, reject))
 
     def logout():
         select(0)
@@ -152,6 +162,52 @@ def exercise(process, server, sender, recipient, report, stage, passed):
         else:
             assert read(2164) == SENDER[2] + '\r\nUser ID\r\n' + sender
             public_only(sender, SENDER[2], recipient, RECIPIENT[2])
+            assert visible(request_list) and ui.message(control(request_list), 0x146) == 1
+            assert ctypes.c_int(ui.message(control(request_list), 0x147)).value == -1  # CB_GETCURSEL
+            assert read(accept) == 'Accept' and read(reject) == 'Reject'
+            assert not enabled(accept) and not enabled(reject)
+
+    def choose_request():
+        select(0, request_list)
+        assert all(visible(i) and enabled(i) for i in (accept, reject))
+        assert read(request_list) == SENDER[2] + '  (' + sender + ')'
+        assert read(2164) == SENDER[2] + '\r\nUser ID\r\n' + sender
+
+    def decide(button, notice):
+        choose_request()
+        click(button)
+        done(notice)
+        assert visible(2163) and 'Refresh to see incoming friend requests.' in read(2164)
+        no_accounts()
+
+    def contacts(peer=None):
+        select(3)
+        assert read(2160) == 'Refresh contacts'
+        assert 'Refresh to see your contacts.' in read(2164)
+        assert not any(visible(i) for i in (request_list, accept, reject))
+        no_accounts()
+        click(2160)
+        done('Contacts refreshed.')
+        assert visible(2164)
+        if peer is None:
+            assert 'No contacts yet.' in read(2164)
+            no_accounts()
+        else:
+            assert peer in (sender, recipient)
+            if peer == sender:
+                name, other, other_name = SENDER[2], recipient, RECIPIENT[2]
+            else:
+                name, other, other_name = RECIPIENT[2], sender, SENDER[2]
+            assert read(2164) == name + '\r\nUser ID\r\n' + peer
+            public_only(peer, name, other, other_name)
+
+    def leave_and_return():
+        ui.message(window, 0x111, 117)
+        ui.wait(lambda: not ui.u.IsWindowVisible(panel))
+        no_accounts()
+        ui.message(window, 0x111, 129)
+        ui.wait(lambda: visible(2164))
+        no_accounts()
 
     def storage(command):
         server.stdin.write(command + '\n')
@@ -214,12 +270,7 @@ def exercise(process, server, sender, recipient, report, stage, passed):
     inbox(False)
     passed()
     stage('navigation_clears_inbox')
-    ui.message(window, 0x111, 117)
-    ui.wait(lambda: not ui.u.IsWindowVisible(panel))
-    no_accounts()
-    ui.message(window, 0x111, 129)
-    ui.wait(lambda: visible(2164))
-    no_accounts()
+    leave_and_return()
     passed()
     stage('reverse_request_pending')
     select(1)
@@ -235,6 +286,86 @@ def exercise(process, server, sender, recipient, report, stage, passed):
     inbox(True)
     passed()
     stage('final_logout')
+    logout()
+    passed()
+
+    # Reuse the pending row from the original 18 checks across fresh logins.
+    stage('recipient_contacts_empty')
+    login(RECIPIENT, recipient)
+    contacts()
+    passed()
+    stage('decision_requires_selection')
+    inbox(False)
+    for button in (accept, reject):
+        ui.message(panel, 0x111, button, control(button))
+        assert enabled(2160) and 'Friend requests refreshed.' in read(2163)
+        assert not enabled(button)
+    passed()
+    stage('navigation_clears_selection')
+    choose_request()
+    leave_and_return()
+    assert 'Refresh to see incoming friend requests.' in read(2164)
+    passed()
+    stage('decision_storage_error_preserves_request')
+    inbox(False)
+    storage('reject-storage')
+    try:
+        decide(accept, 'The service could not process friend requests. Try again later.')
+    finally:
+        storage('accept-storage')
+    contacts()
+    inbox(False)
+    passed()
+    stage('reject_clears_inbox')
+    decide(reject, 'Friend request rejected.')
+    inbox(True)
+    passed()
+    stage('rejected_pair_not_contacts')
+    contacts()
+    logout()
+    login(SENDER, sender)
+    contacts()
+    passed()
+    stage('sender_can_reapply')
+    select(1)
+    find_recipient()
+    send('Friend request sent. Waiting for a response.')
+    logout()
+    passed()
+    stage('accept_new_request')
+    login(RECIPIENT, recipient)
+    inbox(False)
+    decide(accept, 'Friend request accepted.')
+    inbox(True)
+    passed()
+    stage('recipient_contact_public_only')
+    contacts(sender)
+    passed()
+    stage('navigation_clears_contacts')
+    leave_and_return()
+    assert 'Refresh to see your contacts.' in read(2164)
+    passed()
+    stage('recipient_already_friends')
+    select(1)
+    lookup(sender, SENDER, recipient, RECIPIENT)
+    send('You are already friends.')
+    passed()
+    stage('recipient_contacts_logout')
+    contacts(sender)
+    logout()
+    passed()
+    stage('sender_contact_public_only')
+    login(SENDER, sender)
+    inbox(True)
+    contacts(recipient)
+    passed()
+    stage('sender_already_friends')
+    select(1)
+    find_recipient()
+    send('You are already friends.')
+    passed()
+    stage('sender_contacts_logout')
+    contacts(recipient)
     logout()
     passed()
     assert ui.owned(window) and ui.u.PostMessageW(window, 0x10, 0, 0)
@@ -333,7 +464,9 @@ def run(binary, work):
     fixture = binary.with_name('luma_account_ui_fixture.exe')
     source = ROOT / 'LumaLive/client/ui/studio-preview/src'
     inputs = (binary, fixture, SCRIPT, Path(ui.__file__), Path(jobs.__file__),
-              SCRIPT.with_name('run_account_lookup_ui.py'), source / 'AccountPanel.cpp', source / 'StudioPreview.cpp')
+              SCRIPT.with_name('run_account_lookup_ui.py'), source / 'AccountPanel.cpp', source / 'StudioPreview.cpp',
+              source.parent / 'tests/AccountUiFixture.cpp', ROOT / 'LumaLive/client/account/src/AccountService.cpp',
+              ROOT / 'LumaLive/shared/contracts/auth/AuthWire.hpp', ROOT / 'LumaLive/server/auth/src/AuthServiceImpl.cpp')
     profile = work / ('private-' + uuid.uuid4().hex)
     result = dict(status='failed', started_utc=datetime.now(timezone.utc).isoformat(), timeout_seconds=TIMEOUT,
                   timed_out=False, job_empty=False, private_profile_removed=False)
