@@ -39,6 +39,10 @@ EXPECTED = (
     'paging_fixture_ready', 'first_page_exact_100', 'last_page_exact_2_and_stop',
     'refresh_restarts_page_one', 'page_error_clears_cursor', 'paging_recovers_after_refresh',
     'section_clears_cursor', 'navigation_clears_cursor', 'logout_and_other_account_isolation',
+    'removal_requires_selection', 'cancel_preserves_contact', 'refresh_discards_confirmation',
+    'navigation_discards_confirmation', 'removal_storage_error_preserves_contact',
+    'confirmed_removal_clears_selection', 'recipient_refresh_empty_after_removal',
+    'sender_refresh_keeps_all_other_contacts', 'reapply_after_removal', 'new_request_pending_only',
 )
 
 
@@ -74,7 +78,9 @@ def exercise(process, server, sender, recipient, report, stage, passed):
         return ui.text(control(i))
 
     request_list, accept, reject = 2178, 2179, 2180
-    controls = (2100, 2120, 2121, 2160, 2161, 2163, 2164, 2165, request_list, accept, reject)
+    contact_list, remove, confirm, cancel = 2181, 2182, 2166, 2167
+    controls = (2100, 2120, 2121, 2160, 2161, 2163, 2164, 2165, request_list, accept, reject,
+                contact_list, remove, confirm, cancel)
     ui.wait(lambda: all(ui.owned(control(i)) for i in controls))
 
     def click(button):
@@ -109,10 +115,12 @@ def exercise(process, server, sender, recipient, report, stage, passed):
 
     def no_accounts():
         values = (sender, recipient, *SENDER, *RECIPIENT, PASSWORD, 'Page User ', 'page-peer-', 'pageuser')
-        shown = read(2164) + read(2163) + read(request_list)
+        shown = read(2164) + read(2163) + read(request_list) + read(contact_list)
         assert not any(value in shown for value in values), 'Stale account information'
-        assert ui.message(control(request_list), 0x146) == 0  # CB_GETCOUNT
-        assert all(not visible(i) or not enabled(i) for i in (accept, reject))
+        for picker in (request_list, contact_list):
+            assert ui.message(control(picker), 0x146) == 0  # CB_GETCOUNT
+        assert all(not visible(i) or not enabled(i) for i in (accept, reject, remove))
+        assert not visible(confirm) and not visible(cancel)
 
     def logout():
         select(0)
@@ -190,12 +198,18 @@ def exercise(process, server, sender, recipient, report, stage, passed):
         assert not any(visible(i) for i in (request_list, accept, reject))
         no_accounts()
 
-    def contacts(peer=None):
-        select(3)
-        contacts_cleared()
+    def unselected_contacts(count):
+        assert visible(contact_list) and enabled(contact_list) == bool(count)
+        assert ui.message(control(contact_list), 0x146) == count
+        assert ctypes.c_int(ui.message(control(contact_list), 0x147)).value == -1
+        assert visible(remove) and read(remove) == 'Remove contact' and not enabled(remove)
+        assert not visible(confirm) and not visible(cancel)
+
+    def refresh_contacts(peer=None):
         click(2160)
         done('Contacts refreshed. Page 1.')
         assert visible(2164) and not enabled(2161)
+        unselected_contacts(0 if peer is None else 1)
         if peer is None:
             assert 'No contacts yet.' in read(2164)
             no_accounts()
@@ -207,6 +221,27 @@ def exercise(process, server, sender, recipient, report, stage, passed):
                 name, other, other_name = RECIPIENT[2], sender, SENDER[2]
             assert read(2164) == name + '\r\nUser ID\r\n' + peer
             public_only(peer, name, other, other_name)
+
+    def contacts(peer=None):
+        select(3)
+        contacts_cleared()
+        refresh_contacts(peer)
+
+    def start_removal(peer, name, index=0):
+        select(index, contact_list)
+        assert read(contact_list) == name + '  (' + peer + ')'
+        stale_confirm_ignored()  # Selection alone must never authorize removal.
+        click(remove)
+        assert visible(2163) and read(2163) == 'Remove contact ' + peer + '?'
+        assert all(visible(i) and enabled(i) for i in (confirm, cancel))
+        assert read(confirm) == 'Confirm' and read(cancel) == 'Cancel'
+        assert not enabled(contact_list) and not enabled(remove)
+
+    def stale_confirm_ignored():
+        assert not visible(confirm) and not visible(cancel)
+        notice = read(2163)
+        ui.message(panel, 0x111, confirm, control(confirm))
+        assert enabled(2160) and read(2163) == notice
 
     def leave_and_return():
         ui.message(window, 0x111, 117)
@@ -389,12 +424,13 @@ def exercise(process, server, sender, recipient, report, stage, passed):
     contacts_cleared()
     passed()
 
-    def check_page(number):
+    def check_page(number, expected_rows=rows):
         notice = 'Contacts refreshed. Page 1.' if number == 1 else 'Next page loaded. Page 2.'
         done(notice)
         assert visible(2163) and read(2163) == notice
         start = 100 * (number - 1)
-        page = rows[start:start + 100]
+        page = expected_rows[start:start + 100]
+        unselected_contacts(len(page))
         expected = '\r\n\r\n'.join(name + '\r\nUser ID\r\n' + peer for peer, name in page)
         assert visible(2164) and read(2164) == expected, 'Contact page content or order mismatch'
         assert visible(2161) and read(2161) == 'Next page' and enabled(2161) == (number == 1)
@@ -405,8 +441,11 @@ def exercise(process, server, sender, recipient, report, stage, passed):
     check_page(1)
     passed()
     stage('last_page_exact_2_and_stop')
+    # A pending removal on the old page must not carry over to a new row.
+    start_removal(*rows[1], index=1)
     click(2161)
     check_page(2)
+    stale_confirm_ignored()
     # A direct command on the disabled Next button must leave the last page intact.
     ui.message(panel, 0x111, 2161, control(2161))
     assert enabled(2160)
@@ -449,6 +488,90 @@ def exercise(process, server, sender, recipient, report, stage, passed):
     logout()
     login(RECIPIENT, recipient)
     contacts(sender)
+    logout()
+    passed()
+
+    # Only the recipient has exactly one contact. Removing that relationship
+    # must leave all 101 unrelated contacts on the sender's two pages intact.
+    stage('removal_requires_selection')
+    login(RECIPIENT, recipient)
+    contacts(sender)
+    ui.message(panel, 0x111, remove, control(remove))
+    unselected_contacts(1)
+    stale_confirm_ignored()
+    passed()
+    stage('cancel_preserves_contact')
+    start_removal(sender, SENDER[2])
+    click(cancel)
+    assert read(2163) == 'Cancelled.'
+    stale_confirm_ignored()
+    refresh_contacts(sender)
+    passed()
+    stage('refresh_discards_confirmation')
+    start_removal(sender, SENDER[2])
+    refresh_contacts(sender)
+    stale_confirm_ignored()
+    passed()
+    stage('navigation_discards_confirmation')
+    start_removal(sender, SENDER[2])
+    leave_and_return()
+    contacts_cleared()
+    stale_confirm_ignored()
+    refresh_contacts(sender)
+    passed()
+    stage('removal_storage_error_preserves_contact')
+    start_removal(sender, SENDER[2])
+    storage('reject-storage')
+    try:
+        click(confirm)
+        done('Could not remove contact. Refresh to try again.')
+        contacts_cleared()
+    finally:
+        storage('accept-storage')
+    stale_confirm_ignored()
+    refresh_contacts(sender)
+    passed()
+    stage('confirmed_removal_clears_selection')
+    start_removal(sender, SENDER[2])
+    click(confirm)
+    done('Contact removed. Refresh to see your contacts.')
+    contacts_cleared()
+    stale_confirm_ignored()
+    passed()
+    stage('recipient_refresh_empty_after_removal')
+    refresh_contacts()
+    logout()
+    passed()
+    stage('sender_refresh_keeps_all_other_contacts')
+    login(SENDER, sender)
+    remaining = [row for row in rows if row[0] != recipient]
+    assert len(remaining) == 101
+    select(3)
+    contacts_cleared()
+    click(2160)
+    check_page(1, remaining)
+    # Simulate a mismatched selection despite the disabled picker. Neither
+    # the originally confirmed row nor the replacement may be removed.
+    start_removal(*remaining[0])
+    assert ui.message(control(contact_list), 0x14E, 1) == 1
+    click(confirm)
+    contacts_cleared()
+    stale_confirm_ignored()
+    click(2160)
+    check_page(1, remaining)
+    click(2161)
+    check_page(2, remaining)
+    passed()
+    stage('reapply_after_removal')
+    select(1)
+    find_recipient()
+    send('Friend request sent. Waiting for a response.')
+    logout()
+    passed()
+    stage('new_request_pending_only')
+    login(RECIPIENT, recipient)
+    inbox(False)
+    contacts()
     logout()
     passed()
     assert ui.owned(window) and ui.u.PostMessageW(window, 0x10, 0, 0)
