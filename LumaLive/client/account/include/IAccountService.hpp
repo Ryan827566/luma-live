@@ -20,6 +20,22 @@ struct UserLookupResult {
     contracts::auth::PublicUserProfile profile;
 };
 
+struct FriendRequestResult {
+    OperationResult result;
+    // created, already_pending, or incoming_pending on success.
+    std::string status;
+};
+
+struct IncomingFriendRequest {
+    contracts::auth::PublicUserProfile sender;
+    std::int64_t created_at_epoch_seconds{};
+};
+
+struct IncomingFriendRequestsResult {
+    OperationResult result;
+    std::vector<IncomingFriendRequest> requests;
+};
+
 class IAccountService {
 public:
     virtual ~IAccountService() = default;
@@ -41,6 +57,8 @@ public:
 
     virtual OperationResult GetProfile() = 0;
     virtual UserLookupResult FindUserById(std::string user_id) = 0;
+    virtual FriendRequestResult SendFriendRequest(std::string user_id) = 0;
+    virtual IncomingFriendRequestsResult ListIncomingFriendRequests() = 0;
     virtual OperationResult UpdateProfile(std::string username,std::string email,std::string display_name,std::string avatar_url) = 0;
     virtual OperationResult DeleteAccount() = 0;
 

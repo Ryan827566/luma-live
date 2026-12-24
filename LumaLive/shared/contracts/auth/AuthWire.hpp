@@ -1,4 +1,5 @@
 #pragma once
+#include <charconv>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -29,7 +30,11 @@ enum class Type : unsigned char {
     RequestPhoneLoginCode=51, PhoneLoginCodeIssued=52,
     PhoneLogin=53,
     RefreshSession=54, RefreshSessionOk=55,
-    FindUserById=56, UserFound=57
+    FindUserById=56, UserFound=57,
+    // Only the target ID is supplied by the sender. Inbox ownership always
+    // comes from the connection's authenticated session.
+    SendFriendRequest=58, FriendRequestSent=59,
+    ListIncomingFriendRequests=60, IncomingFriendRequests=61
 };
 
 struct Packet {
@@ -71,13 +76,17 @@ inline Packet decode_line(std::string_view s) {
         else c.push_back(x);
     }
     v.push_back(std::move(c));
-    if(v.empty()||v[0].empty()||v[0].find_first_of("\r\n")!=std::string::npos)throw std::invalid_argument("invalid packet");
-    auto n=std::stoul(v[0]);
-    if(n>255)throw std::invalid_argument("invalid packet type");
+    unsigned n{};
+    const auto end=v[0].data()+v[0].size();
+    const auto parsed=std::from_chars(v[0].data(),end,n);
+    if(parsed.ec!=std::errc{}||parsed.ptr!=end||n>255)
+        throw std::invalid_argument("invalid packet type");
     Packet p{static_cast<Type>(n),{}};
-    // Lookup validators must see the original bytes. In particular, an invalid
+    // Lookup and friend request validators must see the original bytes. In particular, an invalid
     // target counts against the actor's budget and cannot match another ID.
-    if(p.type!=Type::FindUserById&&p.type!=Type::UserFound&&s.find_first_of("\r\n")!=std::string_view::npos)
+    if(p.type!=Type::FindUserById&&p.type!=Type::UserFound&&
+       p.type!=Type::SendFriendRequest&&p.type!=Type::ListIncomingFriendRequests&&
+       s.find_first_of("\r\n")!=std::string_view::npos)
         throw std::invalid_argument("invalid line break in packet");
     v.erase(v.begin());
     p.fields=std::move(v);

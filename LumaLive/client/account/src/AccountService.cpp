@@ -3,9 +3,11 @@
 #include "contracts/auth/AuthWire.hpp"
 #include "common/AuthTls.hpp"
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <limits>
 #include <mutex>
+#include <unordered_set>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -319,6 +321,63 @@ public:
             return{{false,"invalid user lookup response","invalid_response"},{}};
         }
         return{{true,"user found"},{q.fields[0],q.fields[1]}};
+    }
+
+    FriendRequestResult SendFriendRequest(std::string user_id)override{
+        std::lock_guard lock(mutex_);
+        if(!AuthenticatedLocked())return{{false,"not authenticated","invalid_session"},{}};
+        if(!contracts::auth::wire::valid_lookup_user_id(user_id))
+            return{{false,"invalid user ID","invalid_user_id"},{}};
+        if(user_id==session_.user.user_id)
+            return{{false,"cannot send a friend request to yourself","self_request"},{}};
+        if(!Send({Type::SendFriendRequest,{session_.token,user_id}}))
+            return{{false,"send failed"},{}};
+        Packet reply;
+        auto result=ReceiveFriendReplyLocked(reply,Type::FriendRequestSent);
+        if(!result.success)return{std::move(result),{}};
+        if(reply.fields.size()!=2||reply.fields[0]!=user_id)
+            return{InvalidFriendResponseLocked(),{}};
+        const auto& status=reply.fields[1];
+        if(status!="created"&&status!="already_pending"&&status!="incoming_pending")
+            return{InvalidFriendResponseLocked(),{}};
+        return{{true,"friend request processed"},status};
+    }
+
+    IncomingFriendRequestsResult ListIncomingFriendRequests()override{
+        std::lock_guard lock(mutex_);
+        if(!AuthenticatedLocked())return{{false,"not authenticated","invalid_session"},{}};
+        if(!Send({Type::ListIncomingFriendRequests,{session_.token}}))
+            return{{false,"send failed"},{}};
+        Packet reply;
+        auto result=ReceiveFriendReplyLocked(reply,Type::IncomingFriendRequests);
+        if(!result.success)return{std::move(result),{}};
+        const auto& fields=reply.fields;
+        std::size_t count{};
+        if(fields.empty()||!ParseFriendNumber(fields[0],count)||count>100||fields.size()!=1+3*count)
+            return{InvalidFriendResponseLocked(),{}};
+
+        // Validate the entire snapshot before exposing any rows to the caller.
+        std::vector<IncomingFriendRequest> requests;
+        requests.reserve(count);
+        std::unordered_set<std::string_view> senders;
+        for(std::size_t i=0;i<count;++i){
+            const auto base=1+3*i;
+            const auto& id=fields[base];
+            const auto& name=fields[base+1];
+            std::int64_t created{};
+            if(!contracts::auth::wire::valid_lookup_user_id(id)||id==session_.user.user_id||
+               !senders.insert(id).second||!contracts::auth::wire::valid_lookup_display_name(name)||
+               !ParseFriendNumber(fields[base+2],created)||created<=0)
+                return{InvalidFriendResponseLocked(),{}};
+            if(!requests.empty()){
+                const auto& previous=requests.back();
+                if(created>previous.created_at_epoch_seconds||
+                   (created==previous.created_at_epoch_seconds&&id<=previous.sender.user_id))
+                    return{InvalidFriendResponseLocked(),{}};
+            }
+            requests.push_back({{id,name},created});
+        }
+        return{{true,"incoming friend requests loaded"},std::move(requests)};
     }
 
     OperationResult GetProfile()override{
@@ -722,6 +781,35 @@ private:
         return iterations!=0;
     }
 
+    template<class Integer>
+    static bool ParseFriendNumber(std::string_view text,Integer& value)noexcept{
+        if(text.empty()||text.front()<'0'||text.front()>'9'||(text.size()>1&&text.front()=='0'))return false;
+        const auto end=text.data()+text.size();
+        const auto parsed=std::from_chars(text.data(),end,value);
+        return parsed.ec==std::errc{}&&parsed.ptr==end;
+    }
+
+    OperationResult InvalidFriendResponseLocked(){
+        DisconnectLocked();
+        return{false,"invalid friend request response","invalid_response"};
+    }
+
+    OperationResult ReceiveFriendReplyLocked(Packet& reply,Type expected){
+        bool malformed=false;
+        if(!Recv(reply,&malformed)){
+            if(malformed)return{false,"invalid friend request response","invalid_response"};
+            return{false,"receive failed"};
+        }
+        if(reply.type==Type::Error){
+            if(reply.fields.size()!=2||reply.fields[0].empty()||
+               reply.fields[0].find('\0')!=std::string::npos||reply.fields[1].find('\0')!=std::string::npos)
+                return InvalidFriendResponseLocked();
+            return Error(reply);
+        }
+        if(reply.type!=expected)return InvalidFriendResponseLocked();
+        return{true,{}};
+    }
+
     OperationResult InvalidChallengeLocked(){
         DisconnectLocked();
         return{false,"invalid authentication challenge","invalid_challenge"};
@@ -826,7 +914,11 @@ private:
         return true;
     }
 
-    bool Recv(Packet&out){
+    bool Recv(Packet&out,bool* malformed=nullptr){
+        const auto invalid_frame=[&]{
+            if(malformed)*malformed=true;
+            return DisconnectLocked();
+        };
         const auto deadline=IoClock::now()+kIoTimeout;
         std::string line;char c=0;
         while(true){
@@ -846,9 +938,9 @@ private:
             if(n==0)return DisconnectLocked();
             if(c=='\n')break;
             line.push_back(c);
-            if(line.size()>64*1024)return DisconnectLocked();
+            if(line.size()>64*1024)return invalid_frame();
         }
-        try{out=luma::contracts::auth::wire::decode_line(line);return true;}catch(...){return DisconnectLocked();}
+        try{out=luma::contracts::auth::wire::decode_line(line);return true;}catch(...){return invalid_frame();}
     }
 
     OperationResult Error(const Packet&p){

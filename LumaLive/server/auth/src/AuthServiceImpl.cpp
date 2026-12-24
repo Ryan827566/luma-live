@@ -18,6 +18,7 @@
 #include <span>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #ifdef _WIN32
@@ -828,15 +829,15 @@ private:
         failures_.erase(LoginUserRateKey(user_id,remote));
     }
 
-    bool TooManyUserLookupRequests(const std::string& user_id){
+    bool TooManyActorRequests(const std::string& key,std::uint32_t limit){
         const auto now=now_epoch();
         std::lock_guard lock(rate_mutex_);
-        auto&state=failures_["user-lookup|"+user_id];
+        auto&state=failures_[key];
         if(state.count==0||now-state.window_started>=60){
             state={};
             state.window_started=now;
         }
-        if(state.count>=30)return true;
+        if(state.count>=limit)return true;
         ++state.count;
         return false;
     }
@@ -929,6 +930,73 @@ private:
         ++identifier_state.count;
         ++source_state.count;
         return false;
+    }
+
+    Packet FriendRequestReply(const Packet& p,const std::string& user_id){
+        using luma::contracts::auth::wire::valid_lookup_display_name;
+        using luma::contracts::auth::wire::valid_lookup_user_id;
+        const auto failed=[]()->Packet{
+            return {Type::Error,{"storage_failed","unable to process friend requests"}};
+        };
+        std::lock_guard lock(store_mutex_);
+        const auto actor=users_.find(user_id);
+        if(actor==users_.end())return {Type::Error,{"invalid_session","account no longer exists"}};
+        const bool sending=p.type==Type::SendFriendRequest;
+        if(TooManyActorRequests((sending?"friend-send|":"friend-inbox|")+user_id,sending?10u:30u))
+            return {Type::Error,{"rate_limited","too many friend requests"}};
+        if(p.fields.size()!=(sending?2u:1u))
+            return {Type::Error,{"invalid_request","invalid friend request fields"}};
+        if(!auth_store_)return failed();
+
+        try{
+            if(sending){
+                const auto& target=p.fields[1];
+                if(!valid_lookup_user_id(target))return {Type::Error,{"invalid_user_id","invalid target user ID"}};
+                if(target==user_id)return {Type::Error,{"self_request","cannot send a friend request to yourself"}};
+                if(!users_.contains(target))return {Type::Error,{"user_not_found","user was not found"}};
+                if(!valid_lookup_user_id(user_id)||!valid_lookup_display_name(actor->second.display_name))return failed();
+                FriendRequestOutcome outcome{};
+                if(!auth_store_->SendFriendRequest({user_id,target,now_epoch()},outcome).IsOk())return failed();
+                switch(outcome){
+                case FriendRequestOutcome::Created:
+                    return {Type::FriendRequestSent,{target,"created"}};
+                case FriendRequestOutcome::AlreadyPending:
+                    return {Type::FriendRequestSent,{target,"already_pending"}};
+                case FriendRequestOutcome::IncomingPending:
+                    return {Type::FriendRequestSent,{target,"incoming_pending"}};
+                case FriendRequestOutcome::UserNotFound:
+                    return {Type::Error,{"user_not_found","user was not found"}};
+                }
+                return failed();
+            }
+
+            std::vector<FriendRequestRecord> requests;
+            if(!auth_store_->ListIncomingFriendRequests(user_id,requests).IsOk()||requests.size()>100)return failed();
+            std::vector<std::string> fields{std::to_string(requests.size())};
+            std::unordered_set<std::string_view> senders;
+            const FriendRequestRecord* previous=nullptr;
+            for(const auto& request:requests){
+                const auto& id=request.sender_id;
+                if(request.recipient_id!=user_id||id==user_id||!valid_lookup_user_id(id)||
+                   request.created_at_epoch_seconds<=0||!senders.insert(id).second)return failed();
+                if(previous&&(previous->created_at_epoch_seconds<request.created_at_epoch_seconds||
+                   (previous->created_at_epoch_seconds==request.created_at_epoch_seconds&&previous->sender_id>id)))
+                    return failed();
+                const auto sender=users_.find(id);
+                if(sender==users_.end())return failed();
+                // A legacy (or subsequently changed) private name must neither
+                // leak control characters nor hide the recipient's entire inbox.
+                const auto& name=sender->second.display_name;
+                fields.push_back(id);
+                fields.push_back(valid_lookup_display_name(name)?name:std::string{});
+                fields.push_back(std::to_string(request.created_at_epoch_seconds));
+                previous=&request;
+            }
+            return {Type::IncomingFriendRequests,std::move(fields)};
+        }catch(const std::exception&){
+            // Store diagnostics may contain private data. Never echo them on the wire.
+            return failed();
+        }
     }
 
     void Handle(Socket s,const Packet&p){
@@ -1297,7 +1365,7 @@ private:
             if(user_id.empty()){bad("invalid_session","session expired or invalid");return;}
             std::lock_guard lock(store_mutex_);
             if(users_.find(user_id)==users_.end()){bad("invalid_session","account no longer exists");return;}
-            if(TooManyUserLookupRequests(user_id)){bad("rate_limited","too many user lookup requests");return;}
+            if(TooManyActorRequests("user-lookup|"+user_id,30)){bad("rate_limited","too many user lookup requests");return;}
             if(p.fields.size()!=2||!luma::contracts::auth::wire::valid_lookup_user_id(p.fields[1])){
                 bad("invalid_user_id","invalid target user ID");return;
             }
@@ -1307,6 +1375,17 @@ private:
                 bad("profile_unavailable","public profile is unavailable");return;
             }
             send(Type::UserFound,{target->second.id,target->second.display_name});
+            return;
+        }
+
+        case Type::SendFriendRequest:
+        case Type::ListIncomingFriendRequests: {
+            if(p.fields.empty()||p.fields[0]!=c.token){bad("invalid_session","invalid session");return;}
+            const auto user_id=require_session();
+            if(user_id.empty()){bad("invalid_session","session expired or invalid");return;}
+            // Complete storage and profile checks before any potentially blocking socket write.
+            auto reply=FriendRequestReply(p,user_id);
+            send(reply.type,std::move(reply.fields));
             return;
         }
 
@@ -2135,6 +2214,8 @@ private:
         case Type::LogoutOk:
         case Type::ProfileOk:
         case Type::UserFound:
+        case Type::FriendRequestSent:
+        case Type::IncomingFriendRequests:
         case Type::UpdateProfileOk:
         case Type::DeleteAccountOk:
         case Type::EmailVerificationIssued:

@@ -165,6 +165,93 @@ void Error(Client& client,const std::string& id,const char* code){
     Require(!result.result.success&&result.result.code==code&&result.profile.user_id.empty()&&result.profile.display_name.empty(),
         "failed client lookup leaked stale public data or wrong code");
 }
+// Reuse the three authenticated users, second connection and injected clock.
+// No external account, clock changes on the host, or extra service processes.
+void FriendRequests(Client& a,Client& b,Client& c,RawClient& raw,std::atomic<std::int64_t>& epoch){
+    const auto aid=a.Session().user.user_id,bid=b.Session().user.user_id,cid=c.Session().user.user_id;
+    const auto sent=[](Client& actor,const std::string& id,const char* expected){
+        const auto result=actor.SendFriendRequest(id);
+        Require(result.result.success&&result.status==expected,"wrong friend request outcome");
+    };
+    const auto denied=[](Client& actor,const std::string& id,const char* code){
+        const auto result=actor.SendFriendRequest(id);
+        Require(!result.result.success&&result.result.code==code&&result.status.empty(),"wrong friend request error");
+    };
+    const auto inbox=[](Client& actor){
+        auto result=actor.ListIncomingFriendRequests();
+        Require(result.result.success,"friend inbox failed");
+        return result.requests;
+    };
+    for(const auto frame:{"59junk|id|created", " 61|0", "+61|0", "256|0", "|0"}){
+        bool rejected=false;
+        try{(void)luma::contracts::auth::wire::decode_line(frame);}
+        catch(const std::invalid_argument&){rejected=true;}
+        Require(rejected,"malformed packet type accepted");
+    }
+    Require(luma::contracts::auth::wire::decode_line("61|0\r\n").type==Type::IncomingFriendRequests,"CRLF rejected");
+    RawError(raw.Exchange({Type::SendFriendRequest,{raw.token,"bad\rid"}}),"invalid_user_id");
+    RawError(raw.Exchange({Type::SendFriendRequest,{raw.token,bid,cid}}),"invalid_request");
+    RawError(raw.Exchange({Type::ListIncomingFriendRequests,{raw.token,bid}}),"invalid_request");
+    Pass("friend_frame_and_actor_fields");
+    denied(a,aid,"self_request");
+    denied(a,bid+"|extra","invalid_user_id");
+    denied(a,"missing-friend-id","user_not_found");
+    RawError(raw.Exchange({Type::SendFriendRequest,{b.Session().token,cid}}),"invalid_session");
+    RawError(raw.Exchange({Type::ListIncomingFriendRequests,{b.Session().token}}),"invalid_session");
+    Require(inbox(a).empty()&&inbox(b).empty()&&inbox(c).empty(),"invalid request wrote data");
+    Pass("friend_invalid_targets_and_cross_connection");
+
+    const auto first=epoch.load();
+    sent(a,bid,"created");
+    epoch.fetch_add(1);
+    sent(a,bid,"already_pending");
+    sent(b,aid,"incoming_pending");
+    sent(c,bid,"created");
+    const auto rows=inbox(b);
+    Require(rows.size()==2&&rows[0].sender.user_id==cid&&rows[0].sender.display_name=="Carol Lookup"&&
+            rows[0].created_at_epoch_seconds==first+1&&rows[1].sender.user_id==aid&&
+            rows[1].sender.display_name=="Alice Lookup"&&rows[1].created_at_epoch_seconds==first,
+            "inbox order, sender, or timestamp mismatch");
+    Require(inbox(a).empty()&&inbox(c).empty(),"sender received an outgoing request");
+    Pass("friend_first_direction_and_inbox_ownership");
+
+    sent(c,aid,"created");
+    const auto reply=raw.Exchange({Type::ListIncomingFriendRequests,{raw.token}});
+    Require(reply.type==Type::IncomingFriendRequests&&reply.fields==std::vector<std::string>{
+        "1",cid,"Carol Lookup",std::to_string(first+1)},"inbox exposed unexpected fields");
+    Require(a.Session().user.user_id==aid&&b.Session().user.user_id==bid,"friend request changed session");
+    Pass("friend_public_fields_only");
+    Require(c.UpdateProfile("lookup.carol","lookup.carol@example.invalid","Carol\x1f Hidden","").success,
+            "legacy sender rename failed");
+    const auto safe=inbox(b);
+    Require(safe.size()==2&&safe[0].sender.user_id==cid&&safe[0].sender.display_name.empty()&&
+            safe[1].sender.display_name=="Alice Lookup","unavailable name disrupted the inbox");
+    Require(c.UpdateProfile("lookup.carol","lookup.carol@example.invalid","Carol Lookup","").success,
+            "sender name restore failed");
+    Pass("friend_legacy_sender_does_not_block_inbox");
+
+    epoch.fetch_add(60);
+    for(int i=0;i<10;++i){
+        if(i%2)sent(a,bid,"already_pending");
+        else RawError(raw.Exchange({Type::SendFriendRequest,{raw.token,"invalid id"}}),"invalid_user_id");
+    }
+    denied(a,bid,"rate_limited");
+    RawError(raw.Exchange({Type::SendFriendRequest,{raw.token,cid}}),"rate_limited");
+    Require(inbox(b).size()==2,"limited sender changed inbox");
+    for(int i=0;i<30;++i)Require(inbox(a).size()==1,"wrong inbox under budget");
+    RawError(raw.Exchange({Type::ListIncomingFriendRequests,{raw.token}}),"rate_limited");
+    const auto limited=a.ListIncomingFriendRequests();
+    Require(!limited.result.success&&limited.result.code=="rate_limited"&&limited.requests.empty(),
+            "rate-limited inbox leaked records");
+    Require(inbox(c).empty(),"friend rate limits crossed actors");
+    Found(a,bid,"Bob Renamed");
+    epoch.fetch_add(59);
+    denied(a,bid,"rate_limited");
+    epoch.fetch_add(1);
+    sent(a,bid,"already_pending");
+    Require(inbox(a).size()==1,"inbox rate window did not reset");
+    Pass("friend_budgets_per_actor_per_operation");
+}
 std::unique_ptr<Client> Account(std::uint16_t port,const std::string& name,const std::string& display){
     auto client=luma::client::account::CreateAccountService();
     Require(client->Connect("127.0.0.1",port).success,"account connect failed");
@@ -247,6 +334,7 @@ int main(){
         }
         RawError(raw.Exchange({Type::FindUserById,{b->Session().token,bid}}),"invalid_session");
         RawFound(raw.Lookup(bid),bid,"Bob Renamed");Pass("authenticated_cross_connection_token_rejected");
+        FriendRequests(*a,*b,*c,raw,epoch);
         epoch.fetch_add(60);
         // One principal has one allowance across connections and valid/invalid/missing targets.
         for(unsigned i=0;i<30;++i){
@@ -262,13 +350,22 @@ int main(){
         epoch.fetch_add(1);RawFound(raw.Lookup(bid),bid,"Bob Renamed");Pass("window_60_seconds_resets");
         Require(b->DeleteAccount().success,"target deletion failed");
         Error(*a,bid,"user_not_found");RawError(raw.Lookup(bid),"user_not_found");Pass("deleted_target_missing");
+        const auto deleted=a->SendFriendRequest(bid);
+        Require(!deleted.result.success&&deleted.result.code=="user_not_found","deleted friend target accepted");
         Require(a->RevokeOtherSessions().success,"session revocation failed");
         RawError(raw.Lookup(cid),"invalid_session");Pass("revoked_connection_rejected");
+        RawError(raw.Exchange({Type::SendFriendRequest,{raw.token,cid}}),"invalid_session");
+        RawError(raw.Exchange({Type::ListIncomingFriendRequests,{raw.token}}),"invalid_session");
+        Pass("friend_revoked_session");
         Found(*a,cid,"Carol Lookup");Pass("revoking_connection_stays_valid");
         Require(a->Logout().success,"actor logout failed");
         const auto signed_out=a->FindUserById(cid);
         Require(!signed_out.result.success&&signed_out.profile.user_id.empty()&&signed_out.profile.display_name.empty(),"signed-out lookup retained result");
         Pass("signed_out_client_rejected");
+        const auto noInbox=a->ListIncomingFriendRequests();
+        Require(!noInbox.result.success&&noInbox.requests.empty()&&!a->SendFriendRequest(cid).result.success,
+                "signed-out friend actions accepted");
+        Pass("friend_signed_out");
         Require(a->Stop().success&&b->Stop().success&&c->Stop().success,"client stop failed");
         Require(server->Stop().IsOk()&&!server->IsRunning(),"isolated server stop failed");Pass("cleanup");
         std::cout<<"lookup_summary cases="<<checks<<" failures=0 status=PASS"<<std::endl;

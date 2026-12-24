@@ -247,5 +247,5 @@ set_tests_properties(luma_preview_network_settings_tests PROPERTIES TIMEOUT 20)
 if(TARGET luma_client_verification)
   add_dependencies(luma_client_verification
     luma_preview_network_settings_tests luma_meeting_invitation_tests
-    luma_user_lookup_tests luma_friend_request_store_tests)
+    luma_user_lookup_tests luma_friend_request_store_tests luma_friend_reply_tests)
 endif()
