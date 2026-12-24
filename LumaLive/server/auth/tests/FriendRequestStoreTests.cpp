@@ -129,6 +129,18 @@ void Contacts(IAuthStore& store, std::string_view id, const Ids& expected,
     Check(actual == expected, "wrong contacts, order or stale output", at);
 }
 
+void ContactPage(IAuthStore& store, std::string_view user, std::string_view after,
+                 const Ids& expected, bool more, ErrorCode code = ErrorCode::None,
+                 Location at = Location::current()) {
+    // Reuse the previous page's last ID and output buffer in one call.
+    Ids actual{"stale", std::string(after)};
+    bool has_more = !more;
+    const auto result = store.ListContactPage(user, actual.back(), actual, has_more);
+    Check(result.Code() == code, "wrong contact page status", at);
+    Check(actual == expected, "wrong contact page, order or stale output", at);
+    Check(has_more == more, "incorrect or stale contact continuation flag", at);
+}
+
 void Validate(Accounts& accounts, const std::string& a, const std::string& b) {
     auto& store = accounts.store;
     constexpr auto invalid = ErrorCode::InvalidArgument;
@@ -146,7 +158,10 @@ void Validate(Accounts& accounts, const std::string& a, const std::string& b) {
         Decide(store, {id, b, 1, 1}, true, invalid);
         Decide(store, {b, id, 1, 1}, false, invalid);
         Contacts(store, id, {}, invalid);
+        ContactPage(store, id, a, {}, false, invalid);
+        if (!id.empty()) ContactPage(store, a, id, {}, false, invalid);
     }
+    ContactPage(store, a, limit, {}, false);
     const auto missing = accounts.prefix + "missing";
     Check(Send(store, {a, missing, 1}) == Outcome::UserNotFound, "unknown recipient");
     Check(Send(store, {missing, b, 1}) == Outcome::UserNotFound, "unknown sender");
@@ -187,6 +202,7 @@ void Lifecycle(Accounts& accounts, IAuthStore* second) {
     RejectSend(first, ab, ErrorCode::InvalidState);
     Decide(first, pending.back(), true, ErrorCode::InvalidState);
     Contacts(first, a, {}, ErrorCode::InvalidState);
+    ContactPage(first, a, b, {}, false, ErrorCode::InvalidState);
     Check(first.Open().IsOk(), "reopen first store");
     if (second) Check(second->Open().IsOk(), "reopen second store");
     Inbox(peer, b, pending);
@@ -255,12 +271,16 @@ void Decisions(Accounts& accounts, IAuthStore& peer) {
     const Request bd{b, d, 104};
     Check(Send(peer, bd) == Outcome::Created, "outgoing pending");
     Contacts(peer, b, {a, c});
+    ContactPage(first, b, a, {c}, false);
     const auto outgoing = Inbox(first, d, {bd}).front();
     Check(Decide(first, outgoing, true) == Decision::Accepted, "opposite side of contact list");
     accounts.Put(a, true);
     first.Close();
     Check(first.Open().IsOk(), "reopen after acceptance");
     Contacts(first, b, {a, c, d});
+    ContactPage(peer, b, a, {c, d}, false);
+    ContactPage(first, b, c, {d}, false);
+    ContactPage(peer, c, a, {b}, false);
     Contacts(peer, a, {b});
     Contacts(first, d, {b});
     Contacts(first, c, {b});
@@ -381,14 +401,29 @@ void Ordering(Accounts& accounts, IAuthStore& peer) {
         }
     };
     accept_page(page);
+    std::sort(contacts.begin(), contacts.end());
+    ContactPage(peer, target, {}, contacts, false); // Exactly 100 accepted and four pending.
     accept_page(Inbox(peer, target, Rows(expected.begin() + 101, expected.end())));
     Inbox(peer, target, {});
     std::sort(contacts.begin(), contacts.end());
-    Contacts(peer, target, Ids(contacts.begin(), contacts.begin() + 100));
+    const Ids first(contacts.begin(), contacts.begin() + 100);
+    const Ids last(contacts.begin() + 100, contacts.end());
+    Contacts(peer, target, first);
+    ContactPage(peer, target, {}, first, true);
+    ContactPage(accounts.store, target, first.back(), last, false);
+    ContactPage(peer, target, contacts.back(), {}, false);
+    ContactPage(peer, target, contacts[3], Ids(contacts.begin() + 4, contacts.end()), false);
+    ContactPage(peer, target, contacts[2], Ids(contacts.begin() + 3, contacts.end() - 1), true);
     Contacts(accounts.store, contacts.back(), {target});
+    const auto outsider = accounts.Add("outsider");
+    ContactPage(peer, outsider, first.back(), {}, false);
+    ContactPage(accounts.store, contacts.back(), first.back(), {}, false);
     Check(peer.DeleteUser(contacts.front()).IsOk(), "delete first contact");
     Contacts(accounts.store, target, Ids(contacts.begin() + 1, contacts.begin() + 101));
     std::cout << "PASS first 100 contacts by byte order and next row\n";
+    Check(peer.DeleteUser(first.back()).IsOk(), "delete cursor contact");
+    ContactPage(accounts.store, target, first.back(), last, false);
+    std::cout << "PASS exclusive contact pages, exact limit, isolation and deleted cursor\n";
 }
 
 void Run(const std::string& connection) {

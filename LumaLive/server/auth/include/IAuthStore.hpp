@@ -89,9 +89,18 @@ public:
         std::string_view recipient_id, std::string_view sender_id,
         std::int64_t request_id, bool accept, FriendDecisionOutcome& outcome) = 0;
 
-    // Contacts are symmetric. Return at most 100 distinct peer IDs in byte order.
-    virtual shared::contracts::Result ListContactIds(
-        std::string_view user_id, std::vector<std::string>& ids) = 0;
+    // Return up to 100 symmetric contacts in ascending byte order, strictly after
+    // after_id. An empty cursor starts the list. A deleted cursor stays valid.
+    // On failure clear ids and set has_more to false.
+    virtual shared::contracts::Result ListContactPage(
+        std::string_view user_id, std::string_view after_id,
+        std::vector<std::string>& ids, bool& has_more) = 0;
+
+    shared::contracts::Result ListContactIds(
+        std::string_view user_id, std::vector<std::string>& ids) {
+        bool has_more{};
+        return ListContactPage(user_id, {}, ids, has_more);
+    }
 
     virtual shared::contracts::Result LoadSecurityEvents(
         std::vector<AuthSecurityEventRecord>& events) = 0;

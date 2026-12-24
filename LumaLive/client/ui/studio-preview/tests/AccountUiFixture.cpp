@@ -38,7 +38,43 @@ class Store final:public IAuthStore {
     std::unique_ptr<IAuthStore> delegate{CreateInMemoryAuthStore()};std::shared_ptr<Mailbox> mailbox;
 public:
     explicit Store(std::shared_ptr<Mailbox> value):mailbox(std::move(value)){}
-    shared::contracts::Result Open()override{return delegate->Open();}
+    // The paging accounts exist only inside this opt-in in-memory UI fixture.
+    shared::contracts::Result Open()override{
+        auto result=delegate->Open();
+        if(!result.IsOk()||!PagingEnabled())return result;
+        for(int i=0;i<=100;++i){
+            const auto suffix=std::to_string(1000+i).substr(1);
+            AuthUserRecord user{};
+            user.id="page-peer-"+suffix;
+            user.username="pageuser"+suffix;
+            user.email=user.username+"@example.invalid";
+            user.display_name="Page User "+suffix;
+            if(auto inserted=delegate->UpsertUser(user);!inserted.IsOk())return inserted;
+        }
+        return result;
+    }
+    static bool PagingEnabled(){
+        char value[3]{};
+        std::size_t length{};
+        return getenv_s(&length,value,sizeof(value),"LUMALIVE_TEST_PAGING")==0&&
+            length==2&&value[0]=='1';
+    }
+    bool SeedContacts(const std::string& id){
+        if(!PagingEnabled()||id.empty())return false;
+        for(int i=0;i<=100;++i){
+            const auto peer="page-peer-"+std::to_string(1000+i).substr(1);
+            FriendRequestOutcome sent{};
+            FriendDecisionOutcome decided{};
+            std::vector<FriendRequestRecord> pending;
+            if(!delegate->SendFriendRequest({id,peer,1},sent).IsOk()||
+               sent!=FriendRequestOutcome::Created||
+               !delegate->ListIncomingFriendRequests(peer,pending).IsOk()||
+               pending.size()!=1||pending[0].sender_id!=id||
+               !delegate->DecideFriendRequest(peer,id,pending[0].request_id,true,decided).IsOk()||
+               decided!=FriendDecisionOutcome::Accepted)return false;
+        }
+        return true;
+    }
     void Close()noexcept override{delegate->Close();}
     shared::contracts::Result LoadUsers(std::vector<AuthUserRecord>& rows)override{return delegate->LoadUsers(rows);}
     shared::contracts::Result UpsertUser(const AuthUserRecord& row)override{
@@ -63,8 +99,14 @@ public:
         if(mailbox->rejectStorage)return shared::contracts::Result::Failure(shared::contracts::ErrorCode::Internal,"fixture storage rejection");
         return delegate->DecideFriendRequest(recipient,sender,id,accept,outcome);
     }
-    shared::contracts::Result ListContactIds(std::string_view id,std::vector<std::string>& ids)override{
-        return delegate->ListContactIds(id,ids);
+    shared::contracts::Result ListContactPage(std::string_view id,std::string_view after,
+        std::vector<std::string>& ids,bool& more)override{
+        if(mailbox->rejectStorage){
+            ids.clear();
+            more=false;
+            return shared::contracts::Result::Failure(shared::contracts::ErrorCode::Internal,"fixture storage rejection");
+        }
+        return delegate->ListContactPage(id,after,ids,more);
     }
     shared::contracts::Result LoadSecurityEvents(std::vector<AuthSecurityEventRecord>& rows)override{return delegate->LoadSecurityEvents(rows);}
     shared::contracts::Result AppendSecurityEvent(const AuthSecurityEventRecord& row)override{return delegate->AppendSecurityEvent(row);}
@@ -95,11 +137,18 @@ int main(int argc,char** argv){
     _putenv_s("LUMALIVE_AUTH_TLS_CERT_FILE","");
     _putenv_s("LUMALIVE_AUTH_TLS_KEY_FILE","");
     auto mailbox=std::make_shared<Mailbox>();
-    auto server=CreateAuthService(std::make_unique<Store>(mailbox),std::make_unique<Email>(mailbox),std::make_unique<Sms>(mailbox));
+    auto store=std::make_unique<Store>(mailbox);
+    auto* fixture=store.get();
+    auto server=CreateAuthService(std::move(store),std::make_unique<Email>(mailbox),std::make_unique<Sms>(mailbox));
     const auto port=static_cast<unsigned short>(argc>1?std::stoi(argv[1]):19241);
     if(!server->StartOnPort(port).IsOk())return 1;
     std::cout<<server->Port()<<std::endl;
     // Only this test executable exposes synthetic delivery through its private stdin/stdout pipe.
-    for(std::string line;std::getline(std::cin,line)&&!line.empty();)std::cout<<mailbox->Command(line)<<std::endl;
+    for(std::string line;std::getline(std::cin,line)&&!line.empty();){
+        constexpr std::string_view prefix="seed-contacts ";
+        if(line.starts_with(prefix))
+            std::cout<<(fixture->SeedContacts(line.substr(prefix.size()))?"OK":"FAILED")<<std::endl;
+        else std::cout<<mailbox->Command(line)<<std::endl;
+    }
     server->Stop();return 0;
 }

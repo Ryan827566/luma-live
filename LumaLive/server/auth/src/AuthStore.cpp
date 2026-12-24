@@ -168,22 +168,32 @@ public:
         return shared::contracts::Result::Ok();
     }
 
-    shared::contracts::Result ListContactIds(
-        std::string_view user_id,std::vector<std::string>& ids) override {
+    shared::contracts::Result ListContactPage(
+        std::string_view user_id,std::string_view after_id,
+        std::vector<std::string>& ids,bool& has_more) override {
         std::lock_guard lock(mutex_);
-        const std::string id(user_id);
+        // The caller may reuse ids.back() as the next cursor.
+        const std::string id(user_id),after(after_id);
         ids.clear();
+        has_more=false;
         if(!opened_)return shared::contracts::Result::Failure(
             shared::contracts::ErrorCode::InvalidState,"auth store is not open");
-        if(!ValidFriendId(id))return shared::contracts::Result::Failure(
-            shared::contracts::ErrorCode::InvalidArgument,"invalid user ID");
+        if(!ValidFriendId(id)||(!after.empty()&&!ValidFriendId(after)))return shared::contracts::Result::Failure(
+            shared::contracts::ErrorCode::InvalidArgument,"invalid user ID or contact cursor");
+        // Keep only the smallest page while scanning links in arbitrary order.
         for(const auto& [request,accepted]:friend_requests_){
-            if(!accepted)continue;
-            if(request.sender_id==id)ids.push_back(request.recipient_id);
-            else if(request.recipient_id==id)ids.push_back(request.sender_id);
+            if(!accepted||(request.sender_id!=id&&request.recipient_id!=id))continue;
+            const auto& peer=request.sender_id==id?request.recipient_id:request.sender_id;
+            if(peer<=after)continue;
+            ids.push_back(peer);
+            std::push_heap(ids.begin(),ids.end());
+            if(ids.size()>100){
+                has_more=true;
+                std::pop_heap(ids.begin(),ids.end());
+                ids.pop_back();
+            }
         }
-        std::sort(ids.begin(),ids.end());
-        if(ids.size()>100)ids.resize(100);
+        std::sort_heap(ids.begin(),ids.end());
         return shared::contracts::Result::Ok();
     }
 
@@ -563,26 +573,34 @@ public:
         return shared::contracts::Result::Ok();
     }
 
-    shared::contracts::Result ListContactIds(
-        std::string_view user_id,std::vector<std::string>& ids) override {
+    shared::contracts::Result ListContactPage(
+        std::string_view user_id,std::string_view after_id,
+        std::vector<std::string>& ids,bool& has_more) override {
         std::lock_guard lock(mutex_);
-        const std::string id(user_id);
+        // The caller may reuse ids.back() as the next cursor.
+        const std::string id(user_id),after(after_id);
         ids.clear();
+        has_more=false;
         if(auto r=CheckOpenLocked();!r.IsOk())return r;
-        if(!ValidFriendId(id))return shared::contracts::Result::Failure(
-            shared::contracts::ErrorCode::InvalidArgument,"invalid user ID");
+        if(!ValidFriendId(id)||(!after.empty()&&!ValidFriendId(after)))return shared::contracts::Result::Failure(
+            shared::contracts::ErrorCode::InvalidArgument,"invalid user ID or contact cursor");
         static constexpr const char* sql=
-            "SELECT CASE WHEN sender_id=$1 THEN recipient_id ELSE sender_id END AS peer_id "
-            "FROM luma_auth_friend_requests WHERE accepted AND (sender_id=$1 OR recipient_id=$1) "
-            "ORDER BY peer_id ASC LIMIT 100";
-        const char* params[]={id.c_str()};
-        PGresult* result=api_.PQexecParams(connection_,sql,1,nullptr,params,nullptr,nullptr,0);
+            "SELECT recipient_id AS peer_id FROM luma_auth_friend_requests "
+            "WHERE accepted AND sender_id=$1 AND recipient_id>$2 "
+            "UNION ALL "
+            "SELECT sender_id AS peer_id FROM luma_auth_friend_requests "
+            "WHERE accepted AND recipient_id=$1 AND sender_id>$2 "
+            "ORDER BY peer_id ASC LIMIT 101";
+        const char* params[]={id.c_str(),after.c_str()};
+        PGresult* result=api_.PQexecParams(connection_,sql,2,nullptr,params,nullptr,nullptr,0);
         if(!result)return FailureLocked("PostgreSQL contact list failed");
         ResultGuard guard{api_,result};
         if(api_.PQresultStatus(result)!=PGRES_TUPLES_OK)return ResultErrorLocked(result);
         const int rows=api_.PQntuples(result);
-        ids.reserve(static_cast<std::size_t>(rows));
-        for(int row=0;row<rows;++row)ids.push_back(Value(result,row,0));
+        has_more=rows>100;
+        const int count=has_more?100:rows;
+        ids.reserve(static_cast<std::size_t>(count));
+        for(int row=0;row<count;++row)ids.push_back(Value(result,row,0));
         return shared::contracts::Result::Ok();
     }
 
