@@ -57,6 +57,15 @@ public:
         std::string_view recipient_id,std::vector<FriendRequestRecord>& requests)override{
         return delegate->ListIncomingFriendRequests(recipient_id,requests);
     }
+    shared::contracts::Result DecideFriendRequest(
+        std::string_view recipient,std::string_view sender,std::int64_t id,bool accept,
+        FriendDecisionOutcome& outcome)override{
+        if(mailbox->rejectStorage)return shared::contracts::Result::Failure(shared::contracts::ErrorCode::Internal,"fixture storage rejection");
+        return delegate->DecideFriendRequest(recipient,sender,id,accept,outcome);
+    }
+    shared::contracts::Result ListContactIds(std::string_view id,std::vector<std::string>& ids)override{
+        return delegate->ListContactIds(id,ids);
+    }
     shared::contracts::Result LoadSecurityEvents(std::vector<AuthSecurityEventRecord>& rows)override{return delegate->LoadSecurityEvents(rows);}
     shared::contracts::Result AppendSecurityEvent(const AuthSecurityEventRecord& row)override{return delegate->AppendSecurityEvent(row);}
 };

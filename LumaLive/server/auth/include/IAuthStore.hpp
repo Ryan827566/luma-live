@@ -41,14 +41,18 @@ struct FriendRequestRecord {
     std::string sender_id;
     std::string recipient_id;
     std::int64_t created_at_epoch_seconds{};
+    std::int64_t request_id{}; // Store-assigned, never reused for a retry after rejection.
 };
 
 enum class FriendRequestOutcome {
     Created,
     AlreadyPending,
     IncomingPending,
-    UserNotFound
+    UserNotFound,
+    AlreadyFriends
 };
+
+enum class FriendDecisionOutcome { Accepted, Rejected, NotFound };
 
 class IAuthStore {
 public:
@@ -79,6 +83,15 @@ public:
     // in ascending byte order. Never return stale records on failure.
     virtual shared::contracts::Result ListIncomingFriendRequests(
         std::string_view recipient_id, std::vector<FriendRequestRecord>& requests) = 0;
+
+    // Match the exact pending request and its owner in one atomic operation.
+    virtual shared::contracts::Result DecideFriendRequest(
+        std::string_view recipient_id, std::string_view sender_id,
+        std::int64_t request_id, bool accept, FriendDecisionOutcome& outcome) = 0;
+
+    // Contacts are symmetric. Return at most 100 distinct peer IDs in byte order.
+    virtual shared::contracts::Result ListContactIds(
+        std::string_view user_id, std::vector<std::string>& ids) = 0;
 
     virtual shared::contracts::Result LoadSecurityEvents(
         std::vector<AuthSecurityEventRecord>& events) = 0;

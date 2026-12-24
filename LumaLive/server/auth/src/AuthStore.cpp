@@ -35,9 +35,12 @@ bool ValidFriendId(std::string_view id) {
     return !id.empty()&&id.size()<=128&&id.find('\0')==std::string_view::npos;
 }
 
+bool ValidFriendPair(std::string_view sender,std::string_view recipient) {
+    return ValidFriendId(sender)&&ValidFriendId(recipient)&&sender!=recipient;
+}
+
 bool ValidFriendRequest(const FriendRequestRecord& request) {
-    return ValidFriendId(request.sender_id)&&ValidFriendId(request.recipient_id)&&
-        request.sender_id!=request.recipient_id&&request.created_at_epoch_seconds>0;
+    return ValidFriendPair(request.sender_id,request.recipient_id)&&request.created_at_epoch_seconds>0;
 }
 
 class InMemoryAuthStore final : public IAuthStore {
@@ -86,8 +89,8 @@ public:
             [user_id](const AuthUserRecord& user){return user.id==user_id;});
         if(it==users_.end())return shared::contracts::Result::Ok();
         users_.erase(it,users_.end());
-        std::erase_if(friend_requests_,[user_id](const FriendRequestRecord& request){
-            return request.sender_id==user_id||request.recipient_id==user_id;
+        std::erase_if(friend_requests_,[user_id](const FriendLink& link){
+            return link.request.sender_id==user_id||link.request.recipient_id==user_id;
         });
         return shared::contracts::Result::Ok();
     }
@@ -107,17 +110,18 @@ public:
             outcome=FriendRequestOutcome::UserNotFound;
             return shared::contracts::Result::Ok();
         }
-        for(const auto& pending:friend_requests_){
-            if(pending.sender_id==request.sender_id&&pending.recipient_id==request.recipient_id){
-                outcome=FriendRequestOutcome::AlreadyPending;
-                return shared::contracts::Result::Ok();
-            }
-            if(pending.sender_id==request.recipient_id&&pending.recipient_id==request.sender_id){
-                outcome=FriendRequestOutcome::IncomingPending;
-                return shared::contracts::Result::Ok();
-            }
+        for(const auto& [existing,accepted]:friend_requests_){
+            const bool same=existing.sender_id==request.sender_id&&existing.recipient_id==request.recipient_id;
+            const bool reverse=existing.sender_id==request.recipient_id&&existing.recipient_id==request.sender_id;
+            if(!same&&!reverse)continue;
+            if(accepted)outcome=FriendRequestOutcome::AlreadyFriends;
+            else outcome=same?FriendRequestOutcome::AlreadyPending:FriendRequestOutcome::IncomingPending;
+            return shared::contracts::Result::Ok();
         }
-        friend_requests_.push_back(request);
+        if(last_request_id_==INT64_MAX)return shared::contracts::Result::Failure(
+            shared::contracts::ErrorCode::Internal,"friend request IDs exhausted");
+        friend_requests_.push_back({request,false});
+        friend_requests_.back().request.request_id=++last_request_id_;
         outcome=FriendRequestOutcome::Created;
         return shared::contracts::Result::Ok();
     }
@@ -131,8 +135,8 @@ public:
             shared::contracts::ErrorCode::InvalidState,"auth store is not open");
         if(!ValidFriendId(id))return shared::contracts::Result::Failure(
             shared::contracts::ErrorCode::InvalidArgument,"invalid recipient ID");
-        for(const auto& request:friend_requests_){
-            if(request.recipient_id==id)requests.push_back(request);
+        for(const auto& [request,accepted]:friend_requests_){
+            if(!accepted&&request.recipient_id==id)requests.push_back(request);
         }
         std::sort(requests.begin(),requests.end(),[](const auto& a,const auto& b){
             if(a.created_at_epoch_seconds!=b.created_at_epoch_seconds)
@@ -140,6 +144,46 @@ public:
             return a.sender_id<b.sender_id;
         });
         if(requests.size()>100)requests.resize(100);
+        return shared::contracts::Result::Ok();
+    }
+
+    shared::contracts::Result DecideFriendRequest(
+        std::string_view recipient_id,std::string_view sender_id,std::int64_t request_id,
+        bool accept,FriendDecisionOutcome& outcome) override {
+        std::lock_guard lock(mutex_);
+        outcome=FriendDecisionOutcome::NotFound;
+        if(!opened_)return shared::contracts::Result::Failure(
+            shared::contracts::ErrorCode::InvalidState,"auth store is not open");
+        if(!ValidFriendPair(sender_id,recipient_id)||request_id<=0)return shared::contracts::Result::Failure(
+            shared::contracts::ErrorCode::InvalidArgument,"invalid friend request decision");
+        for(auto it=friend_requests_.begin();it!=friend_requests_.end();++it){
+            const auto& request=it->request;
+            if(it->accepted||request.request_id!=request_id||
+               request.recipient_id!=recipient_id||request.sender_id!=sender_id)continue;
+            if(accept)it->accepted=true;
+            else friend_requests_.erase(it);
+            outcome=accept?FriendDecisionOutcome::Accepted:FriendDecisionOutcome::Rejected;
+            break;
+        }
+        return shared::contracts::Result::Ok();
+    }
+
+    shared::contracts::Result ListContactIds(
+        std::string_view user_id,std::vector<std::string>& ids) override {
+        std::lock_guard lock(mutex_);
+        const std::string id(user_id);
+        ids.clear();
+        if(!opened_)return shared::contracts::Result::Failure(
+            shared::contracts::ErrorCode::InvalidState,"auth store is not open");
+        if(!ValidFriendId(id))return shared::contracts::Result::Failure(
+            shared::contracts::ErrorCode::InvalidArgument,"invalid user ID");
+        for(const auto& [request,accepted]:friend_requests_){
+            if(!accepted)continue;
+            if(request.sender_id==id)ids.push_back(request.recipient_id);
+            else if(request.recipient_id==id)ids.push_back(request.sender_id);
+        }
+        std::sort(ids.begin(),ids.end());
+        if(ids.size()>100)ids.resize(100);
         return shared::contracts::Result::Ok();
     }
 
@@ -166,7 +210,12 @@ private:
     bool opened_{false};
     std::mutex mutex_;
     std::vector<AuthUserRecord> users_;
-    std::vector<FriendRequestRecord> friend_requests_;
+    struct FriendLink {
+        FriendRequestRecord request;
+        bool accepted{};
+    };
+    std::int64_t last_request_id_{};
+    std::vector<FriendLink> friend_requests_;
     std::vector<AuthSecurityEventRecord> events_;
 };
 
@@ -420,35 +469,46 @@ public:
         // Lock both existing account keys through the insert. The unique index
         // arbitrates concurrent sends in either direction across connections.
         static constexpr const char* insert_sql=
-            "INSERT INTO luma_auth_friend_requests(sender_id,recipient_id,created_at) "
-            "SELECT $1::text,$2::text,$3::bigint "
+            "WITH accounts AS (SELECT $1::text AS sender_id,$2::text AS recipient_id "
             "WHERE EXISTS(SELECT 1 FROM luma_auth_users WHERE user_id=$1 FOR KEY SHARE) "
-            "AND EXISTS(SELECT 1 FROM luma_auth_users WHERE user_id=$2 FOR KEY SHARE) "
-            "ON CONFLICT DO NOTHING RETURNING sender_id";
+            "AND EXISTS(SELECT 1 FROM luma_auth_users WHERE user_id=$2 FOR KEY SHARE)), "
+            "inserted AS (INSERT INTO luma_auth_friend_requests(sender_id,recipient_id,created_at) "
+            "SELECT sender_id,recipient_id,$3::bigint FROM accounts "
+            "ON CONFLICT DO NOTHING RETURNING sender_id) "
+            "SELECT EXISTS(SELECT 1 FROM inserted) FROM accounts";
+        static constexpr const char* lookup_sql=
+            "SELECT sender_id,accepted FROM luma_auth_friend_requests "
+            "WHERE (sender_id=$1 AND recipient_id=$2) OR (sender_id=$2 AND recipient_id=$1)";
         const std::string timestamp=std::to_string(request.created_at_epoch_seconds);
         const char* params[]={request.sender_id.c_str(),request.recipient_id.c_str(),timestamp.c_str()};
-        PGresult* inserted=api_.PQexecParams(connection_,insert_sql,3,nullptr,params,nullptr,nullptr,0);
-        if(!inserted)return FailureLocked("PostgreSQL friend request insert failed");
-        ResultGuard insert_guard{api_,inserted};
-        if(api_.PQresultStatus(inserted)!=PGRES_TUPLES_OK)return ResultErrorLocked(inserted);
-        if(api_.PQntuples(inserted)==1){
-            outcome=FriendRequestOutcome::Created;
+        for(int attempt=0;attempt<3;++attempt){
+            PGresult* inserted=api_.PQexecParams(connection_,insert_sql,3,nullptr,params,nullptr,nullptr,0);
+            if(!inserted)return FailureLocked("PostgreSQL friend request insert failed");
+            ResultGuard insert_guard{api_,inserted};
+            if(api_.PQresultStatus(inserted)!=PGRES_TUPLES_OK)return ResultErrorLocked(inserted);
+            if(api_.PQntuples(inserted)==0){
+                outcome=FriendRequestOutcome::UserNotFound;
+                return shared::contracts::Result::Ok();
+            }
+            if(BoolValue(inserted,0,0)){
+                outcome=FriendRequestOutcome::Created;
+                return shared::contracts::Result::Ok();
+            }
+
+            // A concurrent winner can be invisible to the INSERT's snapshot.
+            // Retry if it was rejected between the conflict and this fresh read.
+            PGresult* link=api_.PQexecParams(connection_,lookup_sql,2,nullptr,params,nullptr,nullptr,0);
+            if(!link)return FailureLocked("PostgreSQL friend request lookup failed");
+            ResultGuard lookup_guard{api_,link};
+            if(api_.PQresultStatus(link)!=PGRES_TUPLES_OK)return ResultErrorLocked(link);
+            if(api_.PQntuples(link)==0)continue;
+            if(BoolValue(link,0,1))outcome=FriendRequestOutcome::AlreadyFriends;
+            else if(Value(link,0,0)==request.sender_id)outcome=FriendRequestOutcome::AlreadyPending;
+            else outcome=FriendRequestOutcome::IncomingPending;
             return shared::contracts::Result::Ok();
         }
-
-        // A concurrent winner can be invisible to the INSERT's snapshot.
-        // Read its original direction in a fresh statement without updating it.
-        static constexpr const char* lookup_sql=
-            "SELECT sender_id FROM luma_auth_friend_requests "
-            "WHERE (sender_id=$1 AND recipient_id=$2) OR (sender_id=$2 AND recipient_id=$1)";
-        PGresult* pending=api_.PQexecParams(connection_,lookup_sql,2,nullptr,params,nullptr,nullptr,0);
-        if(!pending)return FailureLocked("PostgreSQL friend request lookup failed");
-        ResultGuard lookup_guard{api_,pending};
-        if(api_.PQresultStatus(pending)!=PGRES_TUPLES_OK)return ResultErrorLocked(pending);
-        if(api_.PQntuples(pending)==0)outcome=FriendRequestOutcome::UserNotFound;
-        else if(Value(pending,0,0)==request.sender_id)outcome=FriendRequestOutcome::AlreadyPending;
-        else outcome=FriendRequestOutcome::IncomingPending;
-        return shared::contracts::Result::Ok();
+        return shared::contracts::Result::Failure(shared::contracts::ErrorCode::Internal,
+            "friend request changed repeatedly during send");
     }
 
     shared::contracts::Result ListIncomingFriendRequests(
@@ -460,8 +520,8 @@ public:
         if(!ValidFriendId(id))return shared::contracts::Result::Failure(
             shared::contracts::ErrorCode::InvalidArgument,"invalid recipient ID");
         static constexpr const char* sql=
-            "SELECT sender_id,recipient_id,created_at FROM luma_auth_friend_requests "
-            "WHERE recipient_id=$1 ORDER BY created_at DESC,sender_id ASC LIMIT 100";
+            "SELECT sender_id,recipient_id,created_at,request_id FROM luma_auth_friend_requests "
+            "WHERE recipient_id=$1 AND NOT accepted ORDER BY created_at DESC,sender_id ASC LIMIT 100";
         const char* params[]={id.c_str()};
         PGresult* result=api_.PQexecParams(connection_,sql,1,nullptr,params,nullptr,nullptr,0);
         if(!result)return FailureLocked("PostgreSQL friend request list failed");
@@ -470,8 +530,59 @@ public:
         const int rows=api_.PQntuples(result);
         requests.reserve(static_cast<std::size_t>(rows));
         for(int row=0;row<rows;++row){
-            requests.push_back({Value(result,row,0),Value(result,row,1),Int64Value(result,row,2)});
+            requests.push_back({Value(result,row,0),Value(result,row,1),
+                                Int64Value(result,row,2),Int64Value(result,row,3)});
         }
+        return shared::contracts::Result::Ok();
+    }
+
+    shared::contracts::Result DecideFriendRequest(
+        std::string_view recipient_id,std::string_view sender_id,std::int64_t request_id,
+        bool accept,FriendDecisionOutcome& outcome) override {
+        std::lock_guard lock(mutex_);
+        outcome=FriendDecisionOutcome::NotFound;
+        if(auto r=CheckOpenLocked();!r.IsOk())return r;
+        if(!ValidFriendPair(sender_id,recipient_id)||request_id<=0)return shared::contracts::Result::Failure(
+            shared::contracts::ErrorCode::InvalidArgument,"invalid friend request decision");
+
+        // Each statement both checks ownership/version and consumes the pending row.
+        static constexpr const char* accept_sql=
+            "UPDATE luma_auth_friend_requests SET accepted=TRUE "
+            "WHERE recipient_id=$1 AND sender_id=$2 AND request_id=$3 AND NOT accepted RETURNING request_id";
+        static constexpr const char* reject_sql=
+            "DELETE FROM luma_auth_friend_requests "
+            "WHERE recipient_id=$1 AND sender_id=$2 AND request_id=$3 AND NOT accepted RETURNING request_id";
+        const std::string recipient(recipient_id),sender(sender_id),id=std::to_string(request_id);
+        const char* params[]={recipient.c_str(),sender.c_str(),id.c_str()};
+        PGresult* result=api_.PQexecParams(connection_,accept?accept_sql:reject_sql,3,nullptr,params,nullptr,nullptr,0);
+        if(!result)return FailureLocked("PostgreSQL friend request decision failed");
+        ResultGuard guard{api_,result};
+        if(api_.PQresultStatus(result)!=PGRES_TUPLES_OK)return ResultErrorLocked(result);
+        if(api_.PQntuples(result)==1)
+            outcome=accept?FriendDecisionOutcome::Accepted:FriendDecisionOutcome::Rejected;
+        return shared::contracts::Result::Ok();
+    }
+
+    shared::contracts::Result ListContactIds(
+        std::string_view user_id,std::vector<std::string>& ids) override {
+        std::lock_guard lock(mutex_);
+        const std::string id(user_id);
+        ids.clear();
+        if(auto r=CheckOpenLocked();!r.IsOk())return r;
+        if(!ValidFriendId(id))return shared::contracts::Result::Failure(
+            shared::contracts::ErrorCode::InvalidArgument,"invalid user ID");
+        static constexpr const char* sql=
+            "SELECT CASE WHEN sender_id=$1 THEN recipient_id ELSE sender_id END AS peer_id "
+            "FROM luma_auth_friend_requests WHERE accepted AND (sender_id=$1 OR recipient_id=$1) "
+            "ORDER BY peer_id ASC LIMIT 100";
+        const char* params[]={id.c_str()};
+        PGresult* result=api_.PQexecParams(connection_,sql,1,nullptr,params,nullptr,nullptr,0);
+        if(!result)return FailureLocked("PostgreSQL contact list failed");
+        ResultGuard guard{api_,result};
+        if(api_.PQresultStatus(result)!=PGRES_TUPLES_OK)return ResultErrorLocked(result);
+        const int rows=api_.PQntuples(result);
+        ids.reserve(static_cast<std::size_t>(rows));
+        for(int row=0;row<rows;++row)ids.push_back(Value(result,row,0));
         return shared::contracts::Result::Ok();
     }
 
@@ -627,6 +738,11 @@ private:
             "CHECK(octet_length(recipient_id) BETWEEN 1 AND 128),"
             "CHECK(sender_id<>recipient_id)"
             ");"
+            "ALTER TABLE luma_auth_friend_requests "
+            "ADD COLUMN IF NOT EXISTS request_id BIGINT GENERATED BY DEFAULT AS IDENTITY CHECK(request_id>0),"
+            "ADD COLUMN IF NOT EXISTS accepted BOOLEAN NOT NULL DEFAULT FALSE;"
+            "CREATE UNIQUE INDEX IF NOT EXISTS luma_auth_friend_requests_id_idx "
+            "ON luma_auth_friend_requests(request_id);"
             "CREATE UNIQUE INDEX IF NOT EXISTS luma_auth_friend_requests_pair_idx "
             "ON luma_auth_friend_requests((LEAST(sender_id,recipient_id)),(GREATEST(sender_id,recipient_id)));"
             "CREATE INDEX IF NOT EXISTS luma_auth_friend_requests_inbox_idx "

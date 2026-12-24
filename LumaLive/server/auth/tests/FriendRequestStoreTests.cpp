@@ -16,7 +16,9 @@ using namespace luma::server::auth;
 using luma::shared::contracts::ErrorCode;
 using Request = FriendRequestRecord;
 using Outcome = FriendRequestOutcome;
+using Decision = FriendDecisionOutcome;
 using Rows = std::vector<Request>;
+using Ids = std::vector<std::string>;
 using Location = std::source_location;
 
 struct Failure { const char* reason; unsigned line; };
@@ -91,7 +93,7 @@ void RejectSend(IAuthStore& store, const Request& request, ErrorCode code, Locat
     Check(store.SendFriendRequest(request, unused).Code() == code, "wrong send error", at);
 }
 
-void Inbox(IAuthStore& store, std::string_view recipient, const Rows& expected,
+Rows Inbox(IAuthStore& store, std::string_view recipient, const Rows& expected,
            ErrorCode code = ErrorCode::None, Location at = Location::current()) {
     Rows actual{{"stale", "stale", 1}};
     const auto result = store.ListIncomingFriendRequests(recipient, actual);
@@ -102,7 +104,29 @@ void Inbox(IAuthStore& store, std::string_view recipient, const Rows& expected,
         Check(actual[i].recipient_id == recipient, "wrong recipient", at);
         Check(actual[i].created_at_epoch_seconds == expected[i].created_at_epoch_seconds,
               "wrong original timestamp", at);
+        Check(actual[i].request_id > 0, "missing request ID", at);
+        if (expected[i].request_id)
+            Check(actual[i].request_id == expected[i].request_id, "request ID changed", at);
     }
+    return actual;
+}
+
+Decision Decide(IAuthStore& store, const Request& request, bool accept,
+                ErrorCode code = ErrorCode::None, Location at = Location::current()) {
+    Decision outcome = Decision::Accepted;
+    const auto result = store.DecideFriendRequest(request.recipient_id, request.sender_id,
+                                                 request.request_id, accept, outcome);
+    Check(result.Code() == code, "wrong decision status", at);
+    if (code != ErrorCode::None) Check(outcome == Decision::NotFound, "stale decision outcome", at);
+    return outcome;
+}
+
+void Contacts(IAuthStore& store, std::string_view id, const Ids& expected,
+              ErrorCode code = ErrorCode::None, Location at = Location::current()) {
+    Ids actual{"stale"};
+    const auto result = store.ListContactIds(id, actual);
+    Check(result.Code() == code, "wrong contacts status", at);
+    Check(actual == expected, "wrong contacts, order or stale output", at);
 }
 
 void Validate(Accounts& accounts, const std::string& a, const std::string& b) {
@@ -111,16 +135,24 @@ void Validate(Accounts& accounts, const std::string& a, const std::string& b) {
     RejectSend(store, {a, b, 0}, invalid);
     RejectSend(store, {a, b, -1}, invalid);
     RejectSend(store, {a, a, 1}, invalid);
+    Decide(store, {a, b, 1, 0}, true, invalid);
+    Decide(store, {a, b, 1, -1}, false, invalid);
+    Decide(store, {a, a, 1, 1}, true, invalid);
     const auto limit = accounts.Add(std::string(128 - accounts.prefix.size(), 'x'));
     for (const auto& id : {std::string{}, a + '\0' + "trailing", limit + "x"}) {
         RejectSend(store, {id, b, 1}, invalid);
         RejectSend(store, {b, id, 1}, invalid);
         Inbox(store, id, {}, invalid);
+        Decide(store, {id, b, 1, 1}, true, invalid);
+        Decide(store, {b, id, 1, 1}, false, invalid);
+        Contacts(store, id, {}, invalid);
     }
     const auto missing = accounts.prefix + "missing";
     Check(Send(store, {a, missing, 1}) == Outcome::UserNotFound, "unknown recipient");
     Check(Send(store, {missing, b, 1}) == Outcome::UserNotFound, "unknown sender");
     Inbox(store, missing, {});
+    Contacts(store, missing, {});
+    Check(Decide(store, {a, missing, 1, 1}, true) == Decision::NotFound, "missing recipient");
     Inbox(store, a, {});
     Inbox(store, b, {});
     Check(Send(store, {a, limit, 1}) == Outcome::Created, "128-byte recipient");
@@ -145,7 +177,7 @@ void Lifecycle(Accounts& accounts, IAuthStore* second) {
     accounts.Put(a, true);
     accounts.Put(b, true);
     Inbox(peer, a, {});
-    Inbox(peer, b, {cb, ab});
+    const auto pending = Inbox(peer, b, {cb, ab});
     Inbox(first, c, {dc});
     Inbox(first, d, {});
 
@@ -153,9 +185,11 @@ void Lifecycle(Accounts& accounts, IAuthStore* second) {
     first.Close();
     Inbox(first, b, {}, ErrorCode::InvalidState);
     RejectSend(first, ab, ErrorCode::InvalidState);
+    Decide(first, pending.back(), true, ErrorCode::InvalidState);
+    Contacts(first, a, {}, ErrorCode::InvalidState);
     Check(first.Open().IsOk(), "reopen first store");
     if (second) Check(second->Open().IsOk(), "reopen second store");
-    Inbox(peer, b, {cb, ab});
+    Inbox(peer, b, pending);
     Inbox(first, a, {});
     Check(Send(peer, {b, a, 50}) == Outcome::IncomingPending, "pending after reopen");
     std::cout << "PASS first direction, timestamp, rename, isolation and reopen\n";
@@ -172,6 +206,125 @@ void Lifecycle(Accounts& accounts, IAuthStore* second) {
     Check(Send(first, {b, a, 70}) == Outcome::Created, "recreated recipient");
     Inbox(peer, c, {dc});
     std::cout << "PASS deletion from either side\n";
+}
+
+void Decisions(Accounts& accounts, IAuthStore& peer) {
+    auto& first = accounts.store;
+    const auto a = accounts.Add("decide_a"), b = accounts.Add("decide_b");
+    const auto c = accounts.Add("decide_c");
+    const Request ab{a, b, 101}, cb{c, b, 102};
+    Check(Send(first, ab) == Outcome::Created, "send before rejection");
+    const auto original = Inbox(peer, b, {ab}).front();
+    Check(Send(peer, ab) == Outcome::AlreadyPending, "retry before decision");
+    Check(Send(first, cb) == Outcome::Created, "other pending request");
+    const auto other = Inbox(peer, b, {cb, original}).front();
+    Check(other.request_id != original.request_id, "distinct pending IDs");
+    Check(Decide(first, {a, c, 0, original.request_id}, true) == Decision::NotFound, "wrong recipient");
+    Check(Decide(peer, {b, a, 0, original.request_id}, false) == Decision::NotFound, "sender cannot decide");
+    Check(Decide(peer, {c, b, 0, original.request_id}, false) == Decision::NotFound, "wrong sender");
+    Inbox(first, b, {other, original});
+    Contacts(first, b, {});
+    Contacts(peer, a, {});
+
+    Check(Decide(peer, original, false) == Decision::Rejected, "reject pending request");
+    Check(Decide(first, original, false) == Decision::NotFound, "duplicate rejection");
+    Inbox(first, b, {other});
+    Contacts(peer, a, {});
+    Contacts(first, b, {});
+    // Even if a caller resubmits the same record in the same second, the store assigns a new ID.
+    Check(Send(first, original) == Outcome::Created, "send after rejection");
+    const auto retry = Inbox(peer, b, {other, ab}).back();
+    Check(retry.request_id != original.request_id, "reused rejected ID");
+    Check(Decide(first, original, true) == Decision::NotFound, "stale acceptance");
+    Check(Decide(peer, original, false) == Decision::NotFound, "stale rejection");
+    Inbox(first, b, {other, retry});
+    Check(Decide(peer, retry, true) == Decision::Accepted, "accept retry");
+    Check(Decide(first, retry, true) == Decision::NotFound, "duplicate acceptance");
+    Check(Decide(first, retry, false) == Decision::NotFound, "cannot reject accepted request");
+    Check(Send(first, ab) == Outcome::AlreadyFriends, "resend to friend");
+    Check(Send(peer, {b, a, 103}) == Outcome::AlreadyFriends, "reverse send to friend");
+    Inbox(first, b, {other});
+    Inbox(peer, a, {});
+    Contacts(first, a, {b});
+    Contacts(peer, b, {a});
+    Contacts(peer, c, {});
+
+    Check(Send(first, {b, c, 103}) == Outcome::IncomingPending, "unrelated pending pair preserved");
+    Check(Decide(first, other, true) == Decision::Accepted, "second acceptance");
+    const auto d = accounts.Add("decide_d");
+    const Request bd{b, d, 104};
+    Check(Send(peer, bd) == Outcome::Created, "outgoing pending");
+    Contacts(peer, b, {a, c});
+    const auto outgoing = Inbox(first, d, {bd}).front();
+    Check(Decide(first, outgoing, true) == Decision::Accepted, "opposite side of contact list");
+    accounts.Put(a, true);
+    first.Close();
+    Check(first.Open().IsOk(), "reopen after acceptance");
+    Contacts(first, b, {a, c, d});
+    Contacts(peer, a, {b});
+    Contacts(first, d, {b});
+    Contacts(first, c, {b});
+    Inbox(peer, b, {});
+    Check(first.DeleteUser(a).IsOk(), "delete accepted sender");
+    accounts.Put(a);
+    Contacts(first, a, {});
+    Contacts(peer, b, {c, d});
+    Check(peer.DeleteUser(b).IsOk(), "delete accepted recipient");
+    accounts.Put(b);
+    Contacts(first, c, {});
+    Contacts(first, d, {});
+    Contacts(peer, b, {});
+    std::cout << "PASS decision ownership, same-second retries and symmetric contact lifecycle\n";
+}
+
+void DecisionRace(Accounts& accounts, IAuthStore& peer) {
+    auto& first = accounts.store;
+    const auto a = accounts.Add("race_sender"), b = accounts.Add("race_recipient");
+    const Request ab{a, b, 110};
+    Check(Send(first, ab) == Outcome::Created, "send before competing decisions");
+    const auto pending = Inbox(peer, b, {ab}).front();
+    std::latch ready(2);
+    auto task = std::async(std::launch::async, [&] {
+        ready.arrive_and_wait();
+        return Decide(first, pending, true);
+    });
+    ready.arrive_and_wait();
+    const auto reject = Decide(peer, pending, false);
+    const auto accept = task.get();
+    const bool accepted = accept == Decision::Accepted;
+    Check((accepted && reject == Decision::NotFound) ||
+          (accept == Decision::NotFound && reject == Decision::Rejected), "exactly one decision must win");
+    Inbox(first, b, {});
+    Contacts(first, a, accepted ? Ids{b} : Ids{});
+    Contacts(peer, b, accepted ? Ids{a} : Ids{});
+    Check(Send(peer, ab) == (accepted ? Outcome::AlreadyFriends : Outcome::Created), "decision race result");
+    std::cout << "PASS concurrent acceptance and rejection\n";
+}
+
+void ResendRace(Accounts& accounts, IAuthStore& peer) {
+    auto& first = accounts.store;
+    const auto a = accounts.Add("resend_a"), b = accounts.Add("resend_b");
+    const Request ab{a, b, 111};
+    Check(Send(first, ab) == Outcome::Created, "send before concurrent retry");
+    const auto original = Inbox(peer, b, {ab}).front();
+    std::latch ready(2);
+    auto task = std::async(std::launch::async, [&] {
+        ready.arrive_and_wait();
+        return Send(first, ab);
+    });
+    ready.arrive_and_wait();
+    Check(Decide(peer, original, false) == Decision::Rejected, "reject during retry");
+    const auto sent = task.get();
+    if (sent == Outcome::Created) {
+        const auto retry = Inbox(peer, b, {ab}).front();
+        Check(retry.request_id != original.request_id, "concurrent retry reused ID");
+    } else {
+        Check(sent == Outcome::AlreadyPending, "wrong concurrent retry outcome");
+        Inbox(peer, b, {});
+    }
+    Contacts(first, a, {});
+    Contacts(peer, b, {});
+    std::cout << "PASS concurrent resend and rejection\n";
 }
 
 void Race(Accounts& accounts, IAuthStore& peer, bool opposite) {
@@ -217,8 +370,25 @@ void Ordering(Accounts& accounts, IAuthStore& peer) {
     Check(peer.DeleteUser(expected.front().sender_id).IsOk(), "delete newest request's sender");
     Inbox(accounts.store, target, Rows(expected.begin() + 1, expected.begin() + 101));
     accounts.Put(expected.front().sender_id);
-    Inbox(peer, target, Rows(expected.begin() + 1, expected.begin() + 101));
+    const auto page = Inbox(peer, target, Rows(expected.begin() + 1, expected.begin() + 101));
     std::cout << "PASS newest 100, byte-order ties and next row\n";
+
+    Ids contacts;
+    const auto accept_page = [&](const Rows& rows) {
+        for (const auto& request : rows) {
+            Check(Decide(accounts.store, request, true) == Decision::Accepted, "accept ordered request");
+            contacts.push_back(request.sender_id);
+        }
+    };
+    accept_page(page);
+    accept_page(Inbox(peer, target, Rows(expected.begin() + 101, expected.end())));
+    Inbox(peer, target, {});
+    std::sort(contacts.begin(), contacts.end());
+    Contacts(peer, target, Ids(contacts.begin(), contacts.begin() + 100));
+    Contacts(accounts.store, contacts.back(), {target});
+    Check(peer.DeleteUser(contacts.front()).IsOk(), "delete first contact");
+    Contacts(accounts.store, target, Ids(contacts.begin() + 1, contacts.begin() + 101));
+    std::cout << "PASS first 100 contacts by byte order and next row\n";
 }
 
 void Run(const std::string& connection) {
@@ -232,6 +402,9 @@ void Run(const std::string& connection) {
     if (second) Check(second->Open().IsOk(), "open second store");
     Lifecycle(accounts, second.get());
     auto& peer = second ? *second : *first;
+    Decisions(accounts, peer);
+    DecisionRace(accounts, peer);
+    ResendRace(accounts, peer);
     Race(accounts, peer, true);
     Race(accounts, peer, false);
     Ordering(accounts, peer);
