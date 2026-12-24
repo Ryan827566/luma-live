@@ -23,7 +23,12 @@ using Result = luma::client::account::OperationResult;
 enum class Page { Login, Register, Recovery, Profile, Security, Devices, Service };
 enum class Action { None, Connect, Login, Register, RequestReset, Reset, Profile, Logout,
     Refresh, Validate, RequestEmail, VerifyEmail, RequestPhone, VerifyPhone, PhoneCode, PhoneLogin,
-    Password, EnableMfa, DisableMfa, Sessions, Revoke, RevokeOthers, Events, Delete, FindUser };
+    Password, EnableMfa, DisableMfa, Sessions, Revoke, RevokeOthers, Events, Delete,
+    FindUser, SendFriendRequest, IncomingRequests };
+using IncomingRequests = std::vector<luma::client::account::IncomingFriendRequest>;
+bool IsLookupAction(Action action){
+    return action==Action::FindUser||action==Action::SendFriendRequest||action==Action::IncomingRequests;
+}
 constexpr int TabBase=2100, FieldBase=2120, LabelBase=2140, Primary=2160, Secondary=2161,
     Third=2162, Status=2163, Detail=2164, Mode=2165, Confirm=2166, Cancel=2167, Reveal=2168,
     RegisterLink=2170, RecoveryLink=2171, BackLink=2172, MethodLink=2173, MfaLink=2174, ResetCodeLink=2175, MoreLink=2176, Country=2177;
@@ -53,6 +58,9 @@ LRESULT CALLBACK SubmitEdit(HWND h,UINT m,WPARAM w,LPARAM l,UINT_PTR id,DWORD_PT
     return DefSubclassProc(h,m,w,l);
 }
 const wchar_t* ErrorLabel(const std::string& error) {
+    if(error=="self_request")return UiLabel(L"不能向自己发送好友申请。",L"You cannot send a friend request to yourself.");
+    if(error=="storage_failed")return UiLabel(L"服务暂时无法处理好友申请，请稍后重试。",L"The service could not process friend requests. Try again later.");
+    if(error=="access_token_expired")return UiLabel(L"登录状态已失效，请重新登录。",L"Your session is no longer valid. Sign in again.");
     if(error=="invalid_user_id")return UiLabel(L"用户 ID 需为 1–128 个 ASCII 可见字符，不能包含空格或 |。",L"Use 1–128 visible ASCII characters for the user ID, without spaces or |.");
     if(error=="user_not_found")return UiLabel(L"未找到该用户，请检查用户 ID。",L"User not found. Check the user ID.");
     if(error=="profile_unavailable")return UiLabel(L"暂时无法显示该用户的公开资料。",L"This public profile is currently unavailable.");
@@ -73,6 +81,12 @@ const wchar_t* ErrorLabel(const std::string& error) {
     if(error.find("token")!=std::string::npos||error.find("challenge")!=std::string::npos||error.find("code")!=std::string::npos)return UiLabel(L"验证码无效或已过期，请重新获取。",L"The verification code is invalid or expired. Request a new one.");
     return UiLabel(L"操作未完成，请检查填写的信息后重试。",L"Unable to complete the action. Check your information and try again.");
 }
+const wchar_t* FriendRequestLabel(const std::string& status){
+    if(status=="created")return UiLabel(L"好友申请已发送，等待对方回复。",L"Friend request sent. Waiting for a response.");
+    if(status=="already_pending")return UiLabel(L"你已发送过好友申请，正在等待对方回复。",L"Your friend request is already pending.");
+    if(status=="incoming_pending")return UiLabel(L"对方已向你发送好友申请。",L"This user has already sent you a friend request.");
+    return ErrorLabel("invalid_response");
+}
 const wchar_t* SuccessLabel(Action action) {
     switch(action){
     case Action::Connect:return UiLabel(L"已连接账户服务。",L"Connected to the account service.");
@@ -84,6 +98,7 @@ const wchar_t* SuccessLabel(Action action) {
     case Action::PhoneCode:return UiLabel(L"如该手机号已绑定账户，请查收登录验证码。",L"If this phone number is linked to an account, check for a sign-in code.");
     case Action::Logout:return UiLabel(L"已退出登录。",L"You are signed out.");
     case Action::Delete:return UiLabel(L"账户已删除。",L"Your account has been deleted.");
+    case Action::IncomingRequests:return UiLabel(L"已刷新收到的好友申请。",L"Friend requests refreshed.");
     case Action::FindUser:return UiLabel(L"已找到用户。此查询不会添加联系人。",L"User found. This search does not add a contact.");
     case Action::Password:case Action::Reset:return UiLabel(L"密码已更新，请重新登录。",L"Password updated. Sign in again.");
     case Action::EnableMfa:return UiLabel(L"已启用双重验证。请保存右侧密钥和恢复码。",L"Two-step verification is on. Save the key and recovery codes on the right.");
@@ -112,6 +127,12 @@ std::wstring EventText(const contracts::auth::SecurityEvent& event){
     if(localtime_s(&local,&time)==0)std::wcsftime(date,32,L"%Y-%m-%d %H:%M",&local);
     return std::wstring(date)+L"\r\n"+label+L"\r\n\r\n";
 }
+struct LookupReply {
+    std::uint64_t generation{};
+    std::string owner,target,requestStatus;
+    contracts::auth::PublicUserProfile profile;
+    IncomingRequests requests;
+};
 struct Snapshot {
     Action action{};Result result;bool connected{},authenticated{};std::wstring settingsError;
     std::string connectedHost,requestedPhone;std::uint16_t connectedPort{};
@@ -119,8 +140,7 @@ struct Snapshot {
     contracts::auth::UserProfile profile;contracts::auth::SecuritySummary security;
     std::vector<contracts::auth::DeviceSession> sessions;
     std::vector<contracts::auth::SecurityEvent> events;
-    contracts::auth::PublicUserProfile lookupProfile;
-    std::string lookupOwner,lookupTarget;std::uint64_t lookupGeneration{};
+    LookupReply lookup;
 };
 struct Worker {
     std::unique_ptr<Service> service{luma::client::account::CreateAccountService()};
@@ -140,6 +160,8 @@ struct AccountPanel::Impl {
     std::wstring statusText;std::string host{"127.0.0.1"};std::uint16_t port{9100};
     std::string phoneChallenge,verifyChallenge,phoneNumber,verifyNumber,pendingDevice;
     std::optional<contracts::auth::PublicUserProfile> foundUser;
+    std::optional<IncomingRequests> incomingRequests;
+    std::string requestStatus;
     std::uint64_t lookupGeneration{};
     bool busy{},validating{},error{},showPassword{};UINT dpi{96};ULONGLONG nextValidationAt{};
     bool showMfa{},showMethods{},resetCode{},smsCode{};
@@ -149,8 +171,17 @@ struct AccountPanel::Impl {
     int S(int value)const{return MulDiv(value,int(dpi),96);}
     bool IsAuthenticated()const{return window&&state.connected&&state.authenticated&&state.expires_at_epoch_seconds>std::time(nullptr);}
     bool IsLookupPage()const{return page==Page::Profile&&section==1;}
-    void ClearLookup(){++lookupGeneration;foundUser.reset();}
-    void HideLookup(){ClearLookup();if(detail&&IsLookupPage()){RefreshDetail();Notice(L"");}}
+    bool IsInboxPage()const{return page==Page::Profile&&section==2;}
+    bool CanSendRequest()const{
+        return IsLookupPage()&&IsAuthenticated()&&foundUser&&requestStatus.empty()&&
+            !state.profile.user_id.empty()&&foundUser->user_id!=state.profile.user_id&&
+            foundUser->user_id==UiUtf8(Text(fields[0]).c_str());
+    }
+    void ClearLookup(){
+        ++lookupGeneration;foundUser.reset();requestStatus.clear();incomingRequests.reset();
+        if(secondary&&second==Action::SendFriendRequest)EnableWindow(secondary,FALSE);
+    }
+    void HideLookup(){ClearLookup();if(detail&&(IsLookupPage()||IsInboxPage())){RefreshDetail();Notice(L"");}}
     void Close(){ClearLookup();if(window){DestroyWindow(window);window=nullptr;}worker.reset();}
     HWND Make(int id,const wchar_t* cls,const wchar_t* label,DWORD style=0) {
         auto h=CreateWindowExW(0,cls,label,WS_CHILD|WS_CLIPSIBLINGS|style,0,0,1,1,window,reinterpret_cast<HMENU>(INT_PTR(id)),GetModuleHandleW(nullptr),nullptr);
@@ -224,8 +255,12 @@ struct AccountPanel::Impl {
             Buttons(resetCode?Action::Reset:Action::None,UiLabel(L"重置密码",L"Reset password"),resetCode?Action::None:Action::RequestReset,UiLabel(L"发送重置邮件",L"Send reset email"));
             ShowWindow(links[2],SW_SHOW);ShowWindow(links[5],resetCode?SW_HIDE:SW_SHOW);break;
         case Page::Profile:
-            setModes({UiLabel(L"我的资料",L"My profile"),UiLabel(L"查找用户",L"Find user")});
-            if(section==1){Field(0,UiLabel(L"目标用户 ID",L"User ID to find"));Buttons(Action::FindUser,UiLabel(L"查询",L"Find user"));break;}
+            setModes({UiLabel(L"我的资料",L"My profile"),UiLabel(L"查找用户",L"Find user"),UiLabel(L"收到的申请",L"Incoming requests")});
+            if(IsLookupPage()){
+                Field(0,UiLabel(L"目标用户 ID",L"User ID to find"));
+                Buttons(Action::FindUser,UiLabel(L"查询",L"Find user"),Action::SendFriendRequest,UiLabel(L"发送好友申请",L"Send friend request"));break;
+            }
+            if(IsInboxPage()){Buttons(Action::IncomingRequests,UiLabel(L"刷新申请",L"Refresh requests"));break;}
             Field(0,UiLabel(L"用户名",L"Username"),Wide(state.profile.username));Field(1,UiLabel(L"邮箱",L"Email"),Wide(state.profile.email));Field(2,UiLabel(L"显示名称",L"Display name"),Wide(state.profile.display_name));Field(3,UiLabel(L"头像地址（可选）",L"Avatar URL (optional)"),Wide(state.profile.avatar_url));Buttons(Action::Profile,UiLabel(L"保存资料",L"Save changes"),Action::Logout,UiLabel(L"退出登录",L"Sign out"),Action::Delete,UiLabel(L"删除账户",L"Delete account"));break;
         case Page::Security:
             setModes({UiLabel(L"邮箱验证",L"Verify email"),UiLabel(L"手机验证",L"Verify phone"),UiLabel(L"修改密码",L"Change password"),UiLabel(L"双重验证",L"Two-step verification"),UiLabel(L"安全记录",L"Security activity")});
@@ -246,12 +281,26 @@ struct AccountPanel::Impl {
     }
     void RefreshDetail(){
         std::wstring text;
-        SetAccessibleName(detail,IsLookupPage()?UiLabel(L"用户查询结果",L"User search result"):UiLabel(L"账户详情",L"Account details"));
+        SetAccessibleName(detail,IsLookupPage()?UiLabel(L"用户查询结果",L"User search result"):
+            IsInboxPage()?UiLabel(L"收到的好友申请",L"Incoming friend requests"):UiLabel(L"账户详情",L"Account details"));
         if(IsLookupPage()){
             text=UiLabel(L"按用户 ID 查询公开资料。此功能仅查询，不会添加联系人。",L"Find a public profile by user ID. This search does not add a contact.");
-            if(IsAuthenticated()&&foundUser)text=std::wstring(UiLabel(L"查询到的用户 ID",L"Found user ID"))+L"\r\n"+Wide(foundUser->user_id)+L"\r\n\r\n"+
-                UiLabel(L"显示名称",L"Display name")+L"\r\n"+Wide(foundUser->display_name)+L"\r\n\r\n"+
-                UiLabel(L"仅查询，未添加为联系人。",L"Search only. No contact has been added.");
+            if(IsAuthenticated()&&foundUser){
+                text=std::wstring(UiLabel(L"查询到的用户 ID",L"Found user ID"))+L"\r\n"+Wide(foundUser->user_id)+L"\r\n\r\n"+
+                    UiLabel(L"显示名称",L"Display name")+L"\r\n"+Wide(foundUser->display_name)+L"\r\n\r\n";
+                if(foundUser->user_id==state.profile.user_id)text+=UiLabel(L"这是你自己的资料。",L"This is your own profile.");
+                else if(requestStatus.empty())text+=UiLabel(L"仅查询，未添加为联系人。",L"Search only. No contact has been added.");
+                else text+=FriendRequestLabel(requestStatus);
+            }
+        }else if(IsInboxPage()){
+            if(!IsAuthenticated()||!incomingRequests)text=UiLabel(L"点击刷新，查看收到的好友申请。",L"Refresh to see incoming friend requests.");
+            else if(incomingRequests->empty())text=UiLabel(L"暂无待处理的好友申请。",L"No pending friend requests.");
+            else for(const auto& request:*incomingRequests){
+                const auto& sender=request.sender;
+                if(!text.empty())text+=L"\r\n\r\n";
+                text+=sender.display_name.empty()?UiLabel(L"未设置显示名称",L"No display name"):Wide(sender.display_name);
+                text+=L"\r\n";text+=UiLabel(L"用户 ID",L"User ID");text+=L"\r\n"+Wide(sender.user_id);
+            }
         }else if(state.authenticated){text=Wide(state.profile.display_name)+L"\r\n"+Wide(state.profile.email)+L"\r\n\r\n";
             if(page==Page::Profile&&!state.profile.user_id.empty())text+=std::wstring(UiLabel(L"用户 ID",L"User ID"))+L"\r\n"+Wide(state.profile.user_id)+L"\r\n\r\n";
             text+=state.security.email_verified?UiLabel(L"邮箱已验证",L"Email verified"):UiLabel(L"邮箱未验证",L"Email not verified");text+=L"\r\n";
@@ -320,11 +369,14 @@ struct AccountPanel::Impl {
             y+=60;
         }
         const int actionY=y+8,half=(formWidth-8)/2;
-        Move(primary,formX,actionY,second==Action::None?formWidth:half,36);Move(secondary,formX+half+8,actionY,half,36);
+        const bool stackButtons=IsLookupPage()&&half<168;
+        Move(primary,formX,actionY,second==Action::None||stackButtons?formWidth:half,36);
+        if(stackButtons)Move(secondary,formX,actionY+44,formWidth,36);
+        else Move(secondary,formX+half+8,actionY,half,36);
         Move(third,formX,actionY+44,half,30);
-        const int statusY=actionY+(thirdAction==Action::None?48:88);
+        const int statusY=actionY+(stackButtons?92:thirdAction==Action::None?48:88);
         Move(status,formX,statusY,formWidth,52);Move(confirm,formX,statusY+60,half,34);Move(cancel,formX+half+8,statusY+60,half,34);
-        const bool recordView=page==Page::Devices||(page==Page::Security&&(section==3||section==4));
+        const bool recordView=IsInboxPage()||page==Page::Devices||(page==Page::Security&&(section==3||section==4));
         if(recordView)RemovePropW(detail,L"LumaQuietField");else SetPropW(detail,L"LumaQuietField",HANDLE(1));
         SendMessageW(detail,EM_SETMARGINS,EC_LEFTMARGIN|EC_RIGHTMARGIN,MAKELPARAM(recordView?S(12):0,recordView?S(12):0));
         const int detailWidth=formX+contentWidth-detailX;
@@ -341,7 +393,8 @@ struct AccountPanel::Impl {
     void Enable(){
         // Quiet session checks must not disable the focused input or clear edits.
         for(auto f:fields)EnableWindow(f,!busy||validating);for(auto t:tabs)EnableWindow(t,!busy);
-        for(auto h:{primary,secondary,third,mode,country,reveal,confirm,cancel})EnableWindow(h,!busy);
+        for(auto h:{primary,third,mode,country,reveal,confirm,cancel})EnableWindow(h,!busy);
+        EnableWindow(secondary,!busy&&(second!=Action::SendFriendRequest||CanSendRequest()));
         for(auto h:links)EnableWindow(h,!busy);
         if(pending!=Action::None)EnableWindow(mode,FALSE);
         if(validating)EnableWindow(reveal,TRUE);
@@ -368,9 +421,13 @@ struct AccountPanel::Impl {
     bool Required(int i){if(Text(fields[i]).empty()){Notice(UiLabel(L"请填写必填信息。",L"Complete the required fields."),true);SetFocus(fields[i]);return false;}return true;}
     void Start(Action action,bool confirmed=false){
         if(busy||action==Action::None)return;
-        if(action==Action::FindUser){
-            ClearLookup();RefreshDetail();
-            if(!IsLookupPage()||!IsAuthenticated()){Notice(ErrorLabel("invalid_session"),true);return;}
+        if(IsLookupAction(action)){
+            if(!IsWindowVisible(window)||(action==Action::IncomingRequests?!IsInboxPage():!IsLookupPage()))return;
+            if(!IsAuthenticated()){HideLookup();Notice(ErrorLabel("invalid_session"),true);return;}
+            if(action==Action::SendFriendRequest){
+                // Also guard direct WM_COMMAND dispatch to a disabled button.
+                if(!CanSendRequest())return;
+            }else{ClearLookup();RefreshDetail();}
         }
         if((action==Action::Delete||action==Action::Revoke||action==Action::RevokeOthers||action==Action::DisableMfa)&&!confirmed){
             std::wstring prompt=action==Action::Delete?UiLabel(L"删除账户后无法恢复，确认继续？",L"Deleting your account cannot be undone. Continue?"):UiLabel(L"确认执行此安全操作？",L"Confirm this security action?");
@@ -379,6 +436,7 @@ struct AccountPanel::Impl {
         }
         pending=Action::None;ShowWindow(confirm,SW_HIDE);ShowWindow(cancel,SW_HIDE);Enable();
         std::array<std::string,6> values;for(int i=0;i<6;++i)values[i]=UiUtf8(Text(fields[i]).c_str());
+        if(action==Action::SendFriendRequest)values[0]=foundUser->user_id;
         if(action==Action::FindUser&&!contracts::auth::wire::valid_lookup_user_id(values[0])){
             Notice(ErrorLabel("invalid_user_id"),true);SetFocus(fields[0]);return;
         }
@@ -419,12 +477,18 @@ struct AccountPanel::Impl {
         const auto requestGeneration=lookupGeneration;const auto requestOwner=state.profile.user_id;
         try{std::thread([shared,action,address,servicePort,values=std::move(values),challenge,device,requestGeneration,requestOwner]()mutable{
             Snapshot out;out.action=action;if(action==Action::PhoneCode)out.requestedPhone=values[0];auto& s=*shared->service;
-            if(action==Action::FindUser){out.lookupGeneration=requestGeneration;out.lookupOwner=requestOwner;out.lookupTarget=values[0];}
+            if(IsLookupAction(action)){
+                out.lookup.generation=requestGeneration;out.lookup.owner=requestOwner;
+                if(action!=Action::IncomingRequests)out.lookup.target=values[0];
+            }
             try{
                 Result result{true,{}};
                 if(action!=Action::Logout&&(action==Action::Connect||!s.IsRunning()))result=s.Connect(address,servicePort);
                 // Renew a naturally expired access token before sending the user's operation.
                 if(result.success&&action!=Action::Logout&&action!=Action::Refresh&&s.IsRunning()&&!s.IsAuthenticated()&&!s.Session().refresh_token.empty())result=s.RefreshSession();
+                if(result.success&&IsLookupAction(action)&&(!s.IsAuthenticated()||s.Session().user.user_id!=requestOwner)){
+                    s.Stop();result={false,"session expired","invalid_session"};
+                }
                 if(result.success){switch(action){
                 case Action::Connect:break;
                 case Action::Login:result=s.Login(values[0],values[1],"luma-studio","LumaLive Studio",values[2]);break;
@@ -432,7 +496,17 @@ struct AccountPanel::Impl {
                 case Action::RequestReset:result=s.RequestPasswordReset(values[0]);break;
                 case Action::Reset:result=s.ResetPassword(values[1],values[2]);break;
                 case Action::Profile:result=s.UpdateProfile(values[0],values[1],values[2],values[3]);break;
-                case Action::FindUser:{auto lookup=s.FindUserById(values[0]);result=std::move(lookup.result);if(result.success)out.lookupProfile=std::move(lookup.profile);break;}
+                case Action::FindUser:{auto lookup=s.FindUserById(values[0]);result=std::move(lookup.result);if(result.success)out.lookup.profile=std::move(lookup.profile);break;}
+                case Action::SendFriendRequest:{
+                    auto sent=s.SendFriendRequest(values[0]);result=std::move(sent.result);
+                    if(result.success)out.lookup.requestStatus=std::move(sent.status);
+                    break;
+                }
+                case Action::IncomingRequests:{
+                    auto inbox=s.ListIncomingFriendRequests();result=std::move(inbox.result);
+                    if(result.success)out.lookup.requests=std::move(inbox.requests);
+                    break;
+                }
                 case Action::Logout:result=s.Logout();s.Stop();result={true,{}};break;
                 case Action::Refresh:result=s.RefreshSession();break;
                 case Action::RequestEmail:result=s.RequestEmailVerification();break;
@@ -483,25 +557,33 @@ struct AccountPanel::Impl {
     void Poll(){
         std::optional<Snapshot> completed;{std::lock_guard lock(worker->mutex);completed.swap(worker->completed);}
         if(!completed){
-            if(state.authenticated&&!IsAuthenticated()&&foundUser){ClearLookup();if(IsLookupPage()){RefreshDetail();Notice(L"");}}
+            if(state.authenticated&&!IsAuthenticated()&&(foundUser||incomingRequests))HideLookup();
             if(state.authenticated&&!busy&&(!IsAuthenticated()||GetTickCount64()>=nextValidationAt))StartValidation();return;
         }
-        // Lookup payloads belong to one request, page and account. Validation snapshots
-        // deliberately have no lookup payload; keep a valid displayed result separately.
+        // Keep transient results outside the account snapshot. A quiet session check
+        // must neither discard visible results nor restore a previously hidden page.
         const auto previousUser=state.profile.user_id;
-        const bool currentLookupReply=completed->action==Action::FindUser&&
-            completed->lookupGeneration==lookupGeneration&&completed->lookupOwner==previousUser&&
-            completed->lookupOwner==completed->profile.user_id&&IsLookupPage()&&IsAuthenticated()&&
-            IsWindowVisible(window)&&completed->lookupTarget==UiUtf8(Text(fields[0]).c_str())&&
-            (!completed->result.success||completed->lookupProfile.user_id==completed->lookupTarget);
-        auto lookupProfile=std::move(completed->lookupProfile);
-        completed->lookupProfile={};completed->lookupOwner.clear();completed->lookupTarget.clear();
-        busy=false;validating=false;const bool wasAuthenticated=state.authenticated;state=std::move(*completed);const auto action=state.action;
-        if(!state.result.success||!IsAuthenticated()||previousUser!=state.profile.user_id){ClearLookup();if(IsLookupPage())RefreshDetail();}
-        if(action==Action::FindUser){
-            if(state.result.success&&currentLookupReply&&IsAuthenticated())foundUser=std::move(lookupProfile);
-            else ClearLookup();
-            if(IsLookupPage())RefreshDetail();
+        const auto action=completed->action;
+        auto lookup=std::move(completed->lookup);completed->lookup={};
+        const bool currentLookupReply=IsLookupAction(action)&&lookup.generation==lookupGeneration&&
+            lookup.owner==previousUser&&lookup.owner==completed->profile.user_id&&
+            IsAuthenticated()&&IsWindowVisible(window)&&
+            (action==Action::IncomingRequests?IsInboxPage():
+                IsLookupPage()&&lookup.target==UiUtf8(Text(fields[0]).c_str())&&
+                (action!=Action::SendFriendRequest||CanSendRequest())&&
+                (action!=Action::FindUser||!completed->result.success||lookup.profile.user_id==lookup.target));
+        busy=false;validating=false;const bool wasAuthenticated=state.authenticated;state=std::move(*completed);
+        if(IsLookupAction(action)&&state.result.success&&(!IsAuthenticated()||previousUser!=state.profile.user_id)){
+            state.authenticated=false;state.result={false,"session expired","invalid_session"};
+        }
+        if(!state.result.success||!IsAuthenticated()||previousUser!=state.profile.user_id){
+            HideLookup();
+        }else if(IsLookupAction(action)){
+            if(!currentLookupReply)ClearLookup();
+            else if(action==Action::FindUser)foundUser=std::move(lookup.profile);
+            else if(action==Action::SendFriendRequest)requestStatus=std::move(lookup.requestStatus);
+            else incomingRequests=std::move(lookup.requests);
+            if(IsLookupPage()||IsInboxPage())RefreshDetail();
         }
         if(action==Action::Validate){
             nextValidationAt=GetTickCount64()+60000;
@@ -514,10 +596,11 @@ struct AccountPanel::Impl {
         if(success&&state.authenticated&&(action==Action::Login||action==Action::PhoneLogin)){page=Page::Profile;section=0;Configure();if(IsWindowVisible(window))SetFocus(fields[0]);}
         else if((success&&(action==Action::Register||action==Action::Reset||action==Action::Password||action==Action::Logout||action==Action::Delete))||(wasAuthenticated&&!state.authenticated)){page=Page::Login;section=0;showMfa=false;showMethods=false;resetCode=false;phoneChallenge.clear();verifyChallenge.clear();Configure();if(IsWindowVisible(window))SetFocus(fields[0]);}
         else if(success&&(action==Action::Profile||action==Action::Connect||action==Action::Refresh||action==Action::DisableMfa||action==Action::VerifyEmail||action==Action::VerifyPhone||action==Action::Revoke||action==Action::RevokeOthers||action==Action::Sessions)){if(page==Page::Devices||action==Action::DisableMfa)Configure();else RefreshDetail();}
-        if(action==Action::FindUser&&!currentLookupReply&&IsAuthenticated()){
-            if(IsLookupPage())Notice(L"");
+        if(IsLookupAction(action)&&!currentLookupReply&&IsAuthenticated()){
+            if(IsLookupPage()||IsInboxPage())Notice(L"");
         }else if(success){
-            if(action==Action::FindUser)Notice(foundUser?SuccessLabel(action):L"");
+            if(action==Action::SendFriendRequest)Notice(FriendRequestLabel(requestStatus));
+            else if(action==Action::FindUser)Notice(foundUser?SuccessLabel(action):L"");
             else if(action==Action::Connect&&!state.settingsError.empty())Notice((std::wstring(SuccessLabel(action))+L" "+state.settingsError).c_str(),true);
             else Notice(SuccessLabel(action));
             if(action==Action::Events)RefreshDetail();
@@ -565,6 +648,7 @@ struct AccountPanel::Impl {
             const wchar_t* label=UiLabel(L"账户状态",L"Account status");
             if(page==Page::Service)label=UiLabel(L"连接说明",L"Connection details");
             if(IsLookupPage())label=UiLabel(L"用户查询结果",L"User search result");
+            if(IsInboxPage())label=UiLabel(L"收到的好友申请",L"Incoming friend requests");
             if(page==Page::Devices)label=UiLabel(L"已登录的设备",L"Signed-in devices");
             if(page==Page::Security&&section==3)label=UiLabel(L"双重验证信息",L"Two-step verification details");
             if(page==Page::Security&&section==4)label=UiLabel(L"近期安全活动",L"Recent security activity");

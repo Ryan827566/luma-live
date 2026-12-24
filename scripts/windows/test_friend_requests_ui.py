@@ -1,0 +1,410 @@
+"""Exercise real Win32 friend requests on a private loopback fixture (Windows, Python 3.12+)."""
+import argparse
+import ctypes
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import time
+import uuid
+
+import manage_account_service as jobs
+from run_account_lookup_ui import hashes, remove_profile
+import test_account_lookup_ui as ui
+
+SCRIPT = Path(__file__).resolve()
+ROOT = SCRIPT.parents[2]
+DEFAULT_WORK = ROOT / 'output/codex-work/friend-requests-ui'
+TIMEOUT = 180
+PREFIX = 'Local\\LumaLive.FriendRequestsUI.'
+PERMIT = b'LumaLive friend requests UI 1\n'
+SENDER = ('friends.ui.sender', 'sender.friends@example.invalid', 'Public Sender')
+RECIPIENT = ('friends.ui.recipient', 'recipient.friends@example.invalid', 'Public Recipient')
+# register() in the shared lookup test uses this synthetic credential.
+PASSWORD = 'lookup UI fixture password'
+EXPECTED = (
+    'isolated_accounts', 'sender_login', 'self_blocked', 'lookup_public_only',
+    'edit_invalidates_send', 'missing_user_blocked', 'storage_error_clears_target',
+    'request_sent', 'duplicate_pending', 'sender_inbox_empty', 'sender_logout',
+    'recipient_login', 'one_incoming_public_only', 'navigation_clears_inbox',
+    'reverse_request_pending', 'recipient_logout', 'sender_relogin_empty', 'final_logout',
+)
+
+
+def exercise(process, server, sender, recipient, report, stage, passed):
+    def find():
+        assert process.poll() is None, 'Owned studio exited before login'
+        found = []
+
+        @ui.cb
+        def visit(handle, _):
+            if ui.owned(handle) and ui.u.GetDlgItem(handle, 129):
+                found.append(handle)
+            return True
+
+        ui.u.EnumWindows(visit, 0)
+        return found[0] if found else None
+
+    stage('finding_window')
+    window = ui.wait(find)
+    panel = ui.wait(lambda: ui.u.FindWindowExW(window, None, 'LumaAccountPage', None))
+    assert ui.owned(window) and ui.owned(panel)
+    def control(i):
+        return ui.u.GetDlgItem(panel, i)
+
+    def visible(i):
+        return bool(ui.u.IsWindowVisible(control(i)))
+
+    def enabled(i):
+        return bool(ui.u.IsWindowEnabled(control(i)))
+
+    def read(i):
+        return ui.text(control(i))
+
+    ui.wait(lambda: all(ui.owned(control(i)) for i in (2100, 2120, 2121, 2160, 2161, 2163, 2164, 2165)))
+
+    def click(button):
+        assert enabled(button) and (visible(button) or not ui.u.IsWindowVisible(window))
+        ui.message(panel, 0x111, button, control(button))  # WM_COMMAND / BN_CLICKED
+
+    def select(index):
+        assert visible(2165) and enabled(2165)
+        assert ui.message(control(2165), 0x14E, index) == index  # CB_SETCURSEL
+        ui.message(panel, 0x111, (1 << 16) | 2165, control(2165))  # CBN_SELCHANGE
+
+    def done(notice):
+        ui.wait(lambda: enabled(2160) and notice in read(2163))
+
+    def login(account, user_id):
+        ui.wait(lambda: enabled(2160) and read(2160) == 'Sign in')
+        ui.put(control(2120), account[0])
+        ui.put(control(2121), PASSWORD)
+        click(2160)
+        done('signed in')
+        ui.wait(lambda: read(2100) == 'Profile')
+        # Studio completes the workspace transition on its next timer tick.
+        assert ui.owned(window)
+        ui.u.ShowWindow(window, ui.SW_SHOWNOACTIVATE)
+        assert ui.owned(window) and ui.u.SetWindowPos(
+            window, ui.HWND_BOTTOM, 0, 0, 0, 0, ui.SWP_NOMOVE | ui.SWP_NOSIZE | ui.SWP_NOACTIVATE)
+        ui.wait(lambda: all(ui.u.IsWindowVisible(ui.u.GetDlgItem(window, i)) for i in (117, 129)))
+        ui.message(window, 0x111, 129)
+        ui.wait(lambda: visible(2100) and visible(2164))
+        assert 'User ID\r\n' + user_id + '\r\n' in read(2164)
+        click(2100)
+
+    def no_accounts():
+        values = (sender, recipient, *SENDER, *RECIPIENT, PASSWORD)
+        shown = read(2164) + read(2163)
+        assert not any(value in shown for value in values), 'Stale account information'
+
+    def logout():
+        select(0)
+        assert read(2161) == 'Sign out'
+        click(2161)
+        done('signed out')
+        ui.wait(lambda: not ui.u.IsWindowVisible(ui.u.GetDlgItem(window, 117)) and visible(2120))
+        assert read(2100) == 'Sign in' and not visible(2164) and not visible(2161)
+        # Windows protects password edits from cross-process WM_GETTEXT.
+        # Verify only the identifier and public surfaces, never read password fields.
+        assert not read(2120)
+        no_accounts()
+
+    def public_only(user_id, name, other_id, other_name):
+        assert visible(2164)
+        detail = read(2164)
+        assert detail.count(user_id) == 1 and detail.count(name) == 1
+        private = (*SENDER[:2], *RECIPIENT[:2], PASSWORD, other_id, other_name)
+        shown = detail + read(2163)
+        assert not any(value in shown for value in private), 'Unrelated or private account field'
+
+    def lookup(target, account, other_id, other_account):
+        assert read(2160) == 'Find user' and visible(2120) and visible(2161)
+        assert read(2161) == 'Send friend request'
+        ui.put(control(2120), target)
+        click(2160)
+        done('User found')
+        public_only(target, account[2], other_id, other_account[2])
+
+    def find_recipient():
+        lookup(recipient, RECIPIENT, sender, SENDER)
+        assert enabled(2161)
+
+    def send(expected):
+        click(2161)
+        done(expected)
+        assert visible(2163) and not enabled(2161)
+
+    def inbox(empty):
+        select(2)
+        assert read(2160) == 'Refresh requests' and not visible(2161)
+        assert 'Refresh to see incoming friend requests.' in read(2164)
+        no_accounts()
+        click(2160)
+        done('Friend requests refreshed.')
+        assert visible(2164)
+        if empty:
+            assert 'No pending friend requests.' in read(2164)
+            no_accounts()
+        else:
+            assert read(2164) == SENDER[2] + '\r\nUser ID\r\n' + sender
+            public_only(sender, SENDER[2], recipient, RECIPIENT[2])
+
+    def storage(command):
+        server.stdin.write(command + '\n')
+        server.stdin.flush()
+        assert ui.readline(server.stdout) == 'OK'
+
+    stage('sender_login')
+    login(SENDER, sender)
+    passed()
+    stage('self_blocked')
+    select(1)
+    assert not enabled(2161)
+    lookup(sender, SENDER, recipient, RECIPIENT)
+    assert 'This is your own profile.' in read(2164) and not enabled(2161)
+    # Guard against a command reaching the handler even while the button is disabled.
+    ui.message(panel, 0x111, 2161, control(2161))
+    assert enabled(2160) and 'User found' in read(2163)
+    passed()
+    stage('lookup_public_only')
+    find_recipient()
+    passed()
+    stage('edit_invalidates_send')
+    ui.put(control(2120), 'missing-friends-ui')
+    assert not enabled(2161)
+    no_accounts()
+    passed()
+    stage('missing_user_blocked')
+    click(2160)
+    done('User not found')
+    assert not enabled(2161)
+    no_accounts()
+    passed()
+    stage('storage_error_clears_target')
+    find_recipient()
+    storage('reject-storage')
+    try:
+        send('The service could not process friend requests. Try again later.')
+        no_accounts()
+    finally:
+        storage('accept-storage')
+    passed()
+    stage('request_sent')
+    find_recipient()
+    send('Friend request sent. Waiting for a response.')
+    passed()
+    stage('duplicate_pending')
+    find_recipient()
+    send('Your friend request is already pending.')
+    passed()
+    stage('sender_inbox_empty')
+    inbox(True)
+    passed()
+    stage('sender_logout')
+    logout()
+    passed()
+    stage('recipient_login')
+    login(RECIPIENT, recipient)
+    passed()
+    stage('one_incoming_public_only')
+    inbox(False)
+    passed()
+    stage('navigation_clears_inbox')
+    ui.message(window, 0x111, 117)
+    ui.wait(lambda: not ui.u.IsWindowVisible(panel))
+    no_accounts()
+    ui.message(window, 0x111, 129)
+    ui.wait(lambda: visible(2164))
+    no_accounts()
+    passed()
+    stage('reverse_request_pending')
+    select(1)
+    lookup(sender, SENDER, recipient, RECIPIENT)
+    send('This user has already sent you a friend request.')
+    passed()
+    stage('recipient_logout')
+    inbox(False)
+    logout()
+    passed()
+    stage('sender_relogin_empty')
+    login(SENDER, sender)
+    inbox(True)
+    passed()
+    stage('final_logout')
+    logout()
+    passed()
+    assert ui.owned(window) and ui.u.PostMessageW(window, 0x10, 0, 0)
+    assert process.wait(timeout=8) == 0
+    report['studio_closed'] = True
+
+
+def driver(binary, work, job_name):
+    # The controller sends the permit only after Job assignment. Check specific membership too.
+    if not job_name.startswith(PREFIX) or sys.stdin.buffer.readline(64) != PERMIT:
+        return 2
+    kernel = jobs.kernel
+    handle = kernel.OpenJobObjectW(4, False, job_name)
+    if not handle:
+        return 2
+    try:
+        member = jobs.w.BOOL()
+        if not kernel.IsProcessInJob(kernel.GetCurrentProcess(), handle, ctypes.byref(member)) or not member.value:
+            return 2
+    finally:
+        kernel.CloseHandle(handle)
+    profile = Path(os.environ['TEMP']).resolve().parent
+    assert profile.parent == work and profile.name.startswith('private-')
+    report = dict(status='running', in_owned_job=True, checks=[])
+    evidence = work / 'driver.json'
+
+    def save():
+        evidence.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
+
+    def stage(name):
+        report['stage'] = name
+        save()
+
+    def passed():
+        report['checks'].append(report['stage'])
+        save()
+
+    stage('isolated_accounts')
+    env = dict(os.environ, LUMALIVE_AUTH_BIND_ADDRESS='127.0.0.1', LUMALIVE_AUTH_ENV='test',
+               LUMALIVE_UI_LANGUAGE='en-US', LUMALIVE_AUTH_TLS_CA_FILE='', LUMALIVE_AUTH_TLS_CERT_FILE='',
+               LUMALIVE_AUTH_TLS_KEY_FILE='')
+    fixture = binary.with_name('luma_account_ui_fixture.exe')
+    process = server = None
+    try:
+        with socket.socket() as reservation:
+            reservation.bind(('127.0.0.1', 0))
+            port = reservation.getsockname()[1]
+        server = subprocess.Popen([str(fixture), str(port)], cwd=ROOT, env=env, stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                  text=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        assert int(ui.readline(server.stdout)) == port and server.poll() is None
+        report['loopback_port'] = port
+        sender = ui.register(port, *SENDER)
+        recipient = ui.register(port, *RECIPIENT)
+        assert sender != recipient
+        passed()
+        stage('starting_studio')
+        settings = profile / 'account-connection.conf'
+        settings.write_text(f'LumaLiveAccountConnection 1\nhost=127.0.0.1\nport={port}\n', encoding='utf-8')
+        env['LUMALIVE_ACCOUNT_SETTINGS_PATH'] = str(settings)
+        startup = subprocess.STARTUPINFO()
+        startup.dwFlags = subprocess.STARTF_USESHOWWINDOW
+        startup.wShowWindow = ui.SW_HIDE
+        process = subprocess.Popen([str(binary), '--account'], cwd=ROOT, env=env, startupinfo=startup,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        ui.CLIENT_PID = process.pid
+        exercise(process, server, sender, recipient, report, stage, passed)
+        server.stdin.close()
+        assert server.wait(timeout=8) == 0
+        report['status'] = 'passed'
+    except Exception as error:
+        # Never persist UI data, fixture frames, credentials, or raw exceptions.
+        report.update(status='failed', error_type=type(error).__name__)
+        frame = error.__traceback__
+        while frame:
+            if Path(frame.tb_frame.f_code.co_filename).resolve() == SCRIPT:
+                report['driver_line'] = frame.tb_lineno
+            frame = frame.tb_next
+        if isinstance(error, OSError):
+            report['os_error'] = getattr(error, 'winerror', None) or error.errno
+    finally:
+        for child in (process, server):
+            if child is not None and child.poll() is None:
+                child.terminate()
+                child.wait(timeout=5)
+        if server:
+            server.stdin.close()
+            server.stdout.close()
+        report['children_exited'] = all(p is None or p.poll() is not None for p in (process, server))
+        save()
+    return 0 if report['status'] == 'passed' else 1
+
+
+def run(binary, work):
+    started = time.monotonic()
+    fixture = binary.with_name('luma_account_ui_fixture.exe')
+    source = ROOT / 'LumaLive/client/ui/studio-preview/src'
+    inputs = (binary, fixture, SCRIPT, Path(ui.__file__), Path(jobs.__file__),
+              SCRIPT.with_name('run_account_lookup_ui.py'), source / 'AccountPanel.cpp', source / 'StudioPreview.cpp')
+    profile = work / ('private-' + uuid.uuid4().hex)
+    result = dict(status='failed', started_utc=datetime.now(timezone.utc).isoformat(), timeout_seconds=TIMEOUT,
+                  timed_out=False, job_empty=False, private_profile_removed=False)
+    profile.mkdir()
+    try:
+        result['sha256_before'] = hashes(inputs)
+        for name in ('Local', 'Roaming', 'Temp', 'Cache'):
+            (profile / name).mkdir()
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith(('LUMALIVE_', 'OPENAI_', 'ANTHROPIC_'))}
+        env.update(TEMP=str(profile / 'Temp'), TMP=str(profile / 'Temp'), LOCALAPPDATA=str(profile / 'Local'),
+                   APPDATA=str(profile / 'Roaming'), XDG_CACHE_HOME=str(profile / 'Cache'), PYTHONDONTWRITEBYTECODE='1')
+        job_name = PREFIX + uuid.uuid4().hex
+        command = [sys.executable, '-B', str(SCRIPT), str(binary), '--evidence-dir', str(work), '--owned-job', job_name]
+        with subprocess.Popen(command, cwd=ROOT, env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW) as process:
+            job = jobs.child_job(process, job_name)
+            try:
+                process.communicate(PERMIT, timeout=TIMEOUT)
+                result['driver_exit_code'] = process.returncode
+            finally:
+                try:
+                    jobs.terminate_startup(job, process, timeout=10)
+                    result['job_empty'] = True
+                finally:
+                    jobs.kernel.CloseHandle(job)
+        result['sha256_after'] = hashes(inputs)
+        report = json.loads((work / 'driver.json').read_text(encoding='utf-8'))
+        result.update(stage=report.get('stage'), checks=report.get('checks', []))
+        assert result['sha256_before'] == result['sha256_after']
+        assert result['driver_exit_code'] == 0 and report['status'] == 'passed'
+        assert report['in_owned_job'] and report['studio_closed'] and report['children_exited']
+        assert tuple(report['checks']) == EXPECTED
+        result['status'] = 'passed'
+    except Exception as error:
+        result.update(error_type=type(error).__name__, timed_out=isinstance(error, subprocess.TimeoutExpired))
+    finally:
+        try:
+            remove_profile(profile, work)
+            result['private_profile_removed'] = True
+        except Exception as error:
+            result.update(status='failed', cleanup_error=type(error).__name__)
+        result['elapsed_seconds'] = round(time.monotonic() - started, 3)
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('binary', type=Path, help='luma_studio.exe with luma_account_ui_fixture.exe beside it')
+    parser.add_argument('--evidence-dir', type=Path, help='New or empty D: directory')
+    parser.add_argument('--owned-job', help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if sys.version_info < (3, 12) or not __debug__:
+        parser.error('Use Python 3.12+ with assertions enabled')
+    binary = args.binary.resolve()
+    work = (args.evidence_dir or DEFAULT_WORK / ('run-' + uuid.uuid4().hex)).resolve()
+    if any(p.drive.lower() != 'd:' for p in (ROOT, work, binary)) or binary.name.lower() != 'luma_studio.exe':
+        parser.error('Project, luma_studio.exe and evidence must be on D')
+    if args.owned_job:
+        return driver(binary, work, args.owned_job)
+    work.mkdir(parents=True, exist_ok=True)
+    if any(work.iterdir()):
+        parser.error('Choose a new evidence directory to preserve previous results')
+    summary = work / 'summary.json'
+    with summary.open('x', encoding='utf-8') as output:
+        result = run(binary, work)
+        json.dump(result, output, indent=2)
+        output.write('\n')
+    print(json.dumps(dict(status=result['status'], summary=str(summary), checks=len(result.get('checks', [])),
+                          stage=result.get('stage'), error=result.get('error_type') or result.get('cleanup_error'))))
+    return 0 if result['status'] == 'passed' else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
