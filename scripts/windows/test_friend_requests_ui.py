@@ -36,6 +36,9 @@ EXPECTED = (
     'sender_can_reapply', 'accept_new_request', 'recipient_contact_public_only',
     'navigation_clears_contacts', 'recipient_already_friends', 'recipient_contacts_logout',
     'sender_contact_public_only', 'sender_already_friends', 'sender_contacts_logout',
+    'paging_fixture_ready', 'first_page_exact_100', 'last_page_exact_2_and_stop',
+    'refresh_restarts_page_one', 'page_error_clears_cursor', 'paging_recovers_after_refresh',
+    'section_clears_cursor', 'navigation_clears_cursor', 'logout_and_other_account_isolation',
 )
 
 
@@ -105,7 +108,7 @@ def exercise(process, server, sender, recipient, report, stage, passed):
         click(2100)
 
     def no_accounts():
-        values = (sender, recipient, *SENDER, *RECIPIENT, PASSWORD)
+        values = (sender, recipient, *SENDER, *RECIPIENT, PASSWORD, 'Page User ', 'page-peer-', 'pageuser')
         shown = read(2164) + read(2163) + read(request_list)
         assert not any(value in shown for value in values), 'Stale account information'
         assert ui.message(control(request_list), 0x146) == 0  # CB_GETCOUNT
@@ -180,15 +183,19 @@ def exercise(process, server, sender, recipient, report, stage, passed):
         assert visible(2163) and 'Refresh to see incoming friend requests.' in read(2164)
         no_accounts()
 
-    def contacts(peer=None):
-        select(3)
-        assert read(2160) == 'Refresh contacts'
-        assert 'Refresh to see your contacts.' in read(2164)
+    def contacts_cleared():
+        assert visible(2160) and enabled(2160) and read(2160) == 'Refresh contacts'
+        assert visible(2161) and not enabled(2161) and read(2161) == 'Next page'
+        assert read(2164) == 'Refresh to see your contacts.'
         assert not any(visible(i) for i in (request_list, accept, reject))
         no_accounts()
+
+    def contacts(peer=None):
+        select(3)
+        contacts_cleared()
         click(2160)
-        done('Contacts refreshed.')
-        assert visible(2164)
+        done('Contacts refreshed. Page 1.')
+        assert visible(2164) and not enabled(2161)
         if peer is None:
             assert 'No contacts yet.' in read(2164)
             no_accounts()
@@ -368,6 +375,82 @@ def exercise(process, server, sender, recipient, report, stage, passed):
     contacts(recipient)
     logout()
     passed()
+
+    # Keep the original pair. The generated recipient ID can sort before or
+    # after the 101 synthetic peers. Compare every displayed field, in order.
+    stage('paging_fixture_ready')
+    storage('seed-contacts ' + sender)
+    rows = [(f'page-peer-{i:03}', f'Page User {i:03}') for i in range(101)]
+    rows.append((recipient, RECIPIENT[2]))
+    rows.sort(key=lambda row: row[0].encode('ascii'))
+    assert len({peer for peer, _ in rows}) == 102
+    login(SENDER, sender)
+    select(3)
+    contacts_cleared()
+    passed()
+
+    def check_page(number):
+        notice = 'Contacts refreshed. Page 1.' if number == 1 else 'Next page loaded. Page 2.'
+        done(notice)
+        assert visible(2163) and read(2163) == notice
+        start = 100 * (number - 1)
+        page = rows[start:start + 100]
+        expected = '\r\n\r\n'.join(name + '\r\nUser ID\r\n' + peer for peer, name in page)
+        assert visible(2164) and read(2164) == expected, 'Contact page content or order mismatch'
+        assert visible(2161) and read(2161) == 'Next page' and enabled(2161) == (number == 1)
+        report.setdefault('verified_page_sizes', []).append(len(page))
+
+    stage('first_page_exact_100')
+    click(2160)
+    check_page(1)
+    passed()
+    stage('last_page_exact_2_and_stop')
+    click(2161)
+    check_page(2)
+    # A direct command on the disabled Next button must leave the last page intact.
+    ui.message(panel, 0x111, 2161, control(2161))
+    assert enabled(2160)
+    check_page(2)
+    passed()
+    stage('refresh_restarts_page_one')
+    click(2160)
+    check_page(1)
+    passed()
+    stage('page_error_clears_cursor')
+    storage('reject-storage')
+    try:
+        click(2161)
+        done('Could not load contacts. Try again later.')
+        contacts_cleared()
+    finally:
+        storage('accept-storage')
+    passed()
+    stage('paging_recovers_after_refresh')
+    click(2160)
+    check_page(1)
+    click(2161)
+    check_page(2)
+    passed()
+    stage('section_clears_cursor')
+    select(2)
+    no_accounts()
+    select(3)
+    contacts_cleared()
+    click(2160)
+    check_page(1)
+    passed()
+    stage('navigation_clears_cursor')
+    leave_and_return()
+    contacts_cleared()
+    click(2160)
+    check_page(1)
+    passed()
+    stage('logout_and_other_account_isolation')
+    logout()
+    login(RECIPIENT, recipient)
+    contacts(sender)
+    logout()
+    passed()
     assert ui.owned(window) and ui.u.PostMessageW(window, 0x10, 0, 0)
     assert process.wait(timeout=8) == 0
     report['studio_closed'] = True
@@ -413,7 +496,8 @@ def driver(binary, work, job_name):
         with socket.socket() as reservation:
             reservation.bind(('127.0.0.1', 0))
             port = reservation.getsockname()[1]
-        server = subprocess.Popen([str(fixture), str(port)], cwd=ROOT, env=env, stdin=subprocess.PIPE,
+        fixture_env = dict(env, LUMALIVE_TEST_PAGING='1')
+        server = subprocess.Popen([str(fixture), str(port)], cwd=ROOT, env=fixture_env, stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                   text=True, creationflags=subprocess.CREATE_NO_WINDOW)
         assert int(ui.readline(server.stdout)) == port and server.poll() is None
@@ -466,7 +550,8 @@ def run(binary, work):
     inputs = (binary, fixture, SCRIPT, Path(ui.__file__), Path(jobs.__file__),
               SCRIPT.with_name('run_account_lookup_ui.py'), source / 'AccountPanel.cpp', source / 'StudioPreview.cpp',
               source.parent / 'tests/AccountUiFixture.cpp', ROOT / 'LumaLive/client/account/src/AccountService.cpp',
-              ROOT / 'LumaLive/shared/contracts/auth/AuthWire.hpp', ROOT / 'LumaLive/server/auth/src/AuthServiceImpl.cpp')
+              ROOT / 'LumaLive/shared/contracts/auth/AuthWire.hpp', ROOT / 'LumaLive/server/auth/src/AuthServiceImpl.cpp',
+              ROOT / 'LumaLive/server/auth/src/AuthStore.cpp')
     profile = work / ('private-' + uuid.uuid4().hex)
     result = dict(status='failed', started_utc=datetime.now(timezone.utc).isoformat(), timeout_seconds=TIMEOUT,
                   timed_out=False, job_empty=False, private_profile_removed=False)
