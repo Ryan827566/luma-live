@@ -116,6 +116,11 @@ void Exercise(const char* name,Type operation,std::string response,Check check){
         socket.Write(encode({Type::LoginOk,{"test-access","test-refresh","sid","device","Test",
             "me","fixture","fixture@example.invalid","Me","4102444800","4102444800"}}),deadline);
         auto request=socket.Read(deadline);
+        if(operation==Type::ListContactPage&&request.type==Type::ListManagedContacts){
+            Require(request.fields==Fields{"test-access","cursor"},"managed fallback lost cursor");
+            socket.Write(encode({Type::Error,{"unsupported","old server"}}),deadline);
+            request=socket.Read(deadline);
+        }
         if(operation==Type::ListContacts){
             Require(request.type==Type::ListContactPage&&request.fields==Fields{"test-access",""},
                 "expected initial page before legacy fallback");
@@ -123,6 +128,8 @@ void Exercise(const char* name,Type operation,std::string response,Check check){
             request=socket.Read(deadline);
         }
         const Fields expected=operation==Send?Fields{"test-access","target"}:
+            operation==Type::RemoveContact?Fields{"test-access","target","7"}:
+            operation==Type::ListManagedContacts?Fields{"test-access",""}:
             operation==Type::ListContactPage?Fields{"test-access","cursor"}:
             operation==Type::DecideFriendRequest?Fields{"test-access","target","7","accept"}:Fields{"test-access"};
         Require(request.type==operation&&request.fields==expected,"unexpected request fields");
@@ -148,6 +155,12 @@ void Reject(const char* name,Type operation,const std::string& response){
             Require(sent.status.empty(),"returned an untrusted status");result=sent.result;
         }else if(operation==Type::DecideFriendRequest){
             result=client.DecideFriendRequest("target",7,true);
+        }else if(operation==Type::RemoveContact){
+            result=client.RemoveContact("target",7);
+        }else if(operation==Type::ListManagedContacts){
+            const auto list=client.ListManagedContacts();
+            Require(list.contacts.empty()&&list.relationship_ids.empty(),"partial relationship list");
+            result=list.result;
         }else if(operation==Type::ListContacts||operation==Type::ListContactPage){
             const auto list=client.ListContacts(operation==Type::ListContactPage?"cursor":"");
             Require(list.contacts.empty()&&!list.has_more&&!list.legacy_limit,"returned partial contacts");result=list.result;
@@ -173,6 +186,12 @@ void Controls(){
     }
     std::string full;
     for(int i=100;i<200;++i)full+="|peer-"+std::to_string(i)+"|Name";
+    Exercise("legacy-read-only",Type::ListContactPage,"69|1|0|target|Name",[](IAccountService& client){
+        const auto list=client.ListManagedContacts("cursor");
+        Require(list.result.success&&list.contacts.size()==1&&list.relationship_ids.empty(),
+            "old page must be read-only");
+        client.Stop();
+    });
     Exercise("legacy-full-list",Type::ListContacts,"67|100"+full,[](IAccountService& client){
         const auto list=client.ListContacts();
         Require(list.result.success&&list.contacts.size()==100&&!list.has_more&&list.legacy_limit,
@@ -217,6 +236,15 @@ int main(){
         Require(setenv("LUMALIVE_AUTH_ENV","test",1)==0&&unsetenv("LUMALIVE_AUTH_TLS_CA_FILE")==0,"test mode");
 #endif
         Controls();
+        Reject("missing-relationship",Type::ListManagedContacts,"71|1|0|a|Name");
+        Reject("duplicate-relationship",Type::ListManagedContacts,"71|2|0|a|A|7|b|B|7");
+        Reject("zero-relationship",Type::ListManagedContacts,"71|1|0|a|A|0");
+        Reject("padded-relationship",Type::ListManagedContacts,"71|1|0|a|A|07");
+        Reject("unrequested-read-only",Type::ListManagedContacts,"69|0|0");
+        Reject("remove-wrong-id",Type::RemoveContact,"73|other|7");
+        Reject("remove-wrong-key",Type::RemoveContact,"73|target|8");
+        Reject("remove-extra",Type::RemoveContact,"73|target|7|extra");
+        Reject("remove-unexpected-ack",Type::RemoveContact,"65|target|7|accepted");
         Reject("missing-key",Type::ListPendingFriendRequests,"63|1|a|A|33");
         Reject("zero-key",Type::ListPendingFriendRequests,"63|1|a|A|33|0");
         Reject("duplicate-key",Type::ListPendingFriendRequests,"63|2|a|A|33|1|b|B|32|1");

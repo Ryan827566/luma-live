@@ -944,13 +944,15 @@ private:
         if(actor==users_.end())return {Type::Error,{"invalid_session","account no longer exists"}};
         const bool sending=p.type==Type::SendFriendRequest;
         const bool deciding=p.type==Type::DecideFriendRequest;
-        const bool paging=p.type==Type::ListContactPage;
+        const bool removing=p.type==Type::RemoveContact;
+        const bool managed=p.type==Type::ListManagedContacts;
+        const bool paging=managed||p.type==Type::ListContactPage;
         const bool contacts=paging||p.type==Type::ListContacts;
         const bool include_id=p.type==Type::ListPendingFriendRequests;
-        const auto prefix=sending?"friend-send|":deciding?"friend-decide|":contacts?"contacts|":"friend-inbox|";
+        const auto prefix=removing?"contact-remove|":sending?"friend-send|":deciding?"friend-decide|":contacts?"contacts|":"friend-inbox|";
         if(TooManyActorRequests(prefix+user_id,sending?10u:30u))
             return {Type::Error,{"rate_limited","too many friend requests"}};
-        if(p.fields.size()!=((sending||paging)?2u:deciding?4u:1u))
+        if(p.fields.size()!=((sending||paging)?2u:deciding?4u:removing?3u:1u))
             return {Type::Error,{"invalid_request","invalid friend request fields"}};
         if(!auth_store_)return failed();
 
@@ -978,15 +980,23 @@ private:
                 return failed();
             }
 
-            if(deciding){
+            if(deciding||removing){
                 const auto& sender=p.fields[1];
                 const auto& key=p.fields[2];
-                const auto& decision=p.fields[3];
                 std::int64_t id{};
                 const auto end=key.data()+key.size();
                 const auto parsed=std::from_chars(key.data(),end,id);
                 if(!valid_lookup_user_id(sender)||sender==user_id||key.empty()||key.front()=='0'||
-                   parsed.ec!=std::errc{}||parsed.ptr!=end||id<=0||(decision!="accept"&&decision!="reject"))
+                   parsed.ec!=std::errc{}||parsed.ptr!=end||id<=0)
+                    return {Type::Error,{"invalid_request","invalid relationship or request ID"}};
+                if(removing){
+                    bool removed=false;
+                    if(!auth_store_->RemoveContact(user_id,sender,id,removed).IsOk())return failed();
+                    if(!removed)return {Type::Error,{"contact_not_found","contact no longer current"}};
+                    return {Type::ContactRemoved,{sender,key}};
+                }
+                const auto& decision=p.fields[3];
+                if(decision!="accept"&&decision!="reject")
                     return {Type::Error,{"invalid_request","invalid friend decision"}};
                 const bool accept=decision=="accept";
                 FriendDecisionOutcome outcome{};
@@ -1003,10 +1013,13 @@ private:
                     return {Type::Error,{"invalid_request","invalid contact cursor"}};
                 std::vector<std::string> ids;
                 bool more{};
-                if(!auth_store_->ListContactPage(user_id,after,ids,more).IsOk()||
+                std::vector<std::int64_t> keys;
+                if(!auth_store_->ListContactPage(user_id,after,ids,more,managed?&keys:nullptr).IsOk()||
+                   (managed&&keys.size()!=ids.size())||
                    ids.size()>100||(more&&ids.size()!=100))return failed();
                 std::vector<std::string> fields{std::to_string(ids.size())};
                 if(paging)fields.push_back(more?"1":"0");
+                std::unordered_set<std::int64_t> seen;
                 for(std::size_t i=0;i<ids.size();++i){
                     const auto& id=ids[i];
                     if(!valid_lookup_user_id(id)||id==user_id||id<=after||(i&&ids[i-1]>=id))return failed();
@@ -1015,8 +1028,12 @@ private:
                     const auto& name=peer->second.display_name;
                     fields.push_back(id);
                     fields.push_back(valid_lookup_display_name(name)?name:std::string{});
+                    if(managed){
+                        if(keys[i]<=0||!seen.insert(keys[i]).second)return failed();
+                        fields.push_back(std::to_string(keys[i]));
+                    }
                 }
-                return {paging?Type::ContactPage:Type::Contacts,std::move(fields)};
+                return {managed?Type::ManagedContacts:paging?Type::ContactPage:Type::Contacts,std::move(fields)};
             }
 
             std::vector<FriendRequestRecord> requests;
@@ -1437,6 +1454,8 @@ private:
         case Type::ListPendingFriendRequests:
         case Type::DecideFriendRequest:
         case Type::ListContacts:
+        case Type::ListManagedContacts:
+        case Type::RemoveContact:
         case Type::ListContactPage: {
             if(p.fields.empty()||p.fields[0]!=c.token){bad("invalid_session","invalid session");return;}
             const auto user_id=require_session();

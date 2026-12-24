@@ -40,7 +40,8 @@ enum class Type : unsigned char {
     ListPendingFriendRequests=62, PendingFriendRequests=63,
     DecideFriendRequest=64, FriendRequestDecided=65,
     ListContacts=66, Contacts=67,
-    ListContactPage=68, ContactPage=69
+    ListContactPage=68, ContactPage=69,
+    ListManagedContacts=70, ManagedContacts=71, RemoveContact=72, ContactRemoved=73
 };
 
 struct Packet {
@@ -91,7 +92,7 @@ inline Packet decode_line(std::string_view s) {
     // Lookup and friend request validators must see the original bytes. In particular, an invalid
     // target counts against the actor's budget and cannot match another ID.
     if(p.type!=Type::ListPendingFriendRequests&&p.type!=Type::DecideFriendRequest&&p.type!=Type::ListContacts&&
-       p.type!=Type::ListContactPage&&
+       p.type!=Type::ListContactPage&&p.type!=Type::ListManagedContacts&&p.type!=Type::RemoveContact&&
        p.type!=Type::FindUserById&&p.type!=Type::UserFound&&
        p.type!=Type::SendFriendRequest&&p.type!=Type::ListIncomingFriendRequests&&
        s.find_first_of("\r\n")!=std::string_view::npos)

@@ -330,6 +330,35 @@ void FriendRequests(Client& a,Client& b,Client& c,RawClient& raw,std::atomic<std
         "unexpected decision fields");
     RawError(raw.Exchange({Type::DecideFriendRequest,{raw.token,cid,otherId,"accept"}}),"request_not_found");
     Pass("decision_ack_and_replay");
+
+    const auto managed=a.ListManagedContacts();
+    const auto reverse=b.ListManagedContacts();
+    Require(managed.result.success&&reverse.result.success&&managed.contacts.size()==1&&
+        managed.contacts[0].user_id==bid&&managed.relationship_ids==std::vector<std::int64_t>{current}&&
+        reverse.relationship_ids==managed.relationship_ids&&a.ListContacts().relationship_ids.empty(),
+        "managed and read-only contacts diverged");
+    Pass("managed_contact_mutual_keys");
+    const auto activeKey=std::to_string(current);
+    RawError(raw.Exchange({Type::RemoveContact,{b.Session().token,aid,activeKey}}),"invalid_session");
+    RawError(raw.Exchange({Type::RemoveContact,{raw.token,bid,"0"+activeKey}}),"invalid_request");
+    RawError(raw.Exchange({Type::RemoveContact,{raw.token,bid,activeKey,cid}}),"invalid_request");
+    Require(c.RemoveContact(bid,current).code=="contact_not_found"&&
+            a.RemoveContact(aid,current).code=="invalid_request"&&
+            a.RemoveContact(bid,0).code=="invalid_request"&&contacts(a).size()==1,
+            "unrelated actor or bad key removed contact");
+    Pass("contact_removal_session_and_pair");
+    Require(b.RemoveContact(aid,current).success&&contacts(a).empty()&&contacts(b).empty()&&
+        a.RemoveContact(bid,current).code=="contact_not_found","removal not symmetric or replayed");
+    Pass("contact_removed_and_repeat_rejected");
+    sent(a,bid,"created");
+    const auto rebuilt=findA();
+    Require(rebuilt!=current&&a.RemoveContact(bid,rebuilt).code=="contact_not_found"&&findA()==rebuilt,
+        "pending request removed");
+    Require(b.DecideFriendRequest(aid,rebuilt,true).success&&
+        a.RemoveContact(bid,current).code=="contact_not_found"&&contacts(a).size()==1&&
+        b.ListManagedContacts().relationship_ids==std::vector<std::int64_t>{rebuilt},
+        "stale removal affected new friendship");
+    Pass("contact_removal_protects_pending_and_readded");
 }
 std::unique_ptr<Client> Account(std::uint16_t port,const std::string& name,const std::string& display){
     auto client=luma::client::account::CreateAccountService();

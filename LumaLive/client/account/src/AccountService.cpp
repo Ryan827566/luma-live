@@ -374,43 +374,79 @@ public:
         return{true,"friend request processed"};
     }
 
+    OperationResult RemoveContact(std::string peer_id,std::int64_t relationship_id)override{
+        std::lock_guard lock(mutex_);
+        if(!AuthenticatedLocked())return{false,"not authenticated","invalid_session"};
+        if(!contracts::auth::wire::valid_lookup_user_id(peer_id)||peer_id==session_.user.user_id||relationship_id<=0)
+            return{false,"invalid contact","invalid_request"};
+        const auto key=std::to_string(relationship_id);
+        if(!Send({Type::RemoveContact,{session_.token,peer_id,key}}))return{false,"send failed"};
+        Packet reply;
+        auto result=ReceiveFriendReplyLocked(reply,Type::ContactRemoved);
+        if(!result.success)return result;
+        if(reply.fields.size()!=2||reply.fields[0]!=peer_id||reply.fields[1]!=key)
+            return InvalidFriendResponseLocked();
+        return{true,"contact removed"};
+    }
+
     ContactsResult ListContacts(std::string_view after)override{
         std::lock_guard lock(mutex_);
+        return ReadContactsLocked(after,false);
+    }
+
+    ContactsResult ListManagedContacts(std::string_view after)override{
+        std::lock_guard lock(mutex_);
+        auto page=ReadContactsLocked(after,true);
+        // No relationship IDs on older servers. Never synthesize one or retry a removal.
+        if(!page.result.success&&page.result.code=="unsupported")return ReadContactsLocked(after,false);
+        return page;
+    }
+
+private:
+    ContactsResult ReadContactsLocked(std::string_view after,bool managed){
         if(!AuthenticatedLocked())return{{false,"not authenticated","invalid_session"},{}};
         if(!after.empty()&&!contracts::auth::wire::valid_lookup_user_id(after))
             return{{false,"invalid contact cursor","invalid_request"},{}};
-        if(!Send({Type::ListContactPage,{session_.token,std::string(after)}}))return{{false,"send failed"},{}};
+        if(!Send({managed?Type::ListManagedContacts:Type::ListContactPage,{session_.token,std::string(after)}}))return{{false,"send failed"},{}};
         Packet reply;
-        auto result=ReceiveFriendReplyLocked(reply,Type::ContactPage);
+        auto result=ReceiveFriendReplyLocked(reply,managed?Type::ManagedContacts:Type::ContactPage);
         // A legacy list is only meaningful on the first page. Never silently restart a continuation.
-        const bool legacy=after.empty()&&!result.success&&result.code=="unsupported";
+        const bool legacy=!managed&&after.empty()&&!result.success&&result.code=="unsupported";
         if(legacy){
             if(!Send({Type::ListContacts,{session_.token}}))return{{false,"send failed"},{}};
             result=ReceiveFriendReplyLocked(reply,Type::Contacts);
         }
         if(!result.success)return{std::move(result),{}};
         const auto& fields=reply.fields;
-        const std::size_t header=legacy?1:2;
+        const std::size_t header=legacy?1:2, width=managed?3:2;
         std::size_t count{};
-        if(fields.size()<header||!ParseFriendNumber(fields[0],count)||count>100||fields.size()!=header+2*count)
+        if(fields.size()<header||!ParseFriendNumber(fields[0],count)||count>100||fields.size()!=header+width*count)
             return{InvalidFriendResponseLocked(),{}};
         if(!legacy&&fields[1]!="0"&&(fields[1]!="1"||count!=100))
             return{InvalidFriendResponseLocked(),{}};
         std::vector<contracts::auth::PublicUserProfile> contacts;
         contacts.reserve(count);
+        std::vector<std::int64_t> keys;
+        std::unordered_set<std::int64_t> seen;
         for(std::size_t i=0;i<count;++i){
-            const auto& id=fields[header+2*i];
-            const auto& name=fields[header+2*i+1];
+            const auto base=header+width*i;
+            const auto& id=fields[base];
+            const auto& name=fields[base+1];
+            if(managed){
+                std::int64_t key{};
+                if(!ParseFriendNumber(fields[base+2],key)||key<=0||!seen.insert(key).second)
+                    return{InvalidFriendResponseLocked(),{}};
+                keys.push_back(key);
+            }
             if(!contracts::auth::wire::valid_lookup_user_id(id)||id==session_.user.user_id||id<=after||
                !contracts::auth::wire::valid_lookup_display_name(name)||
                (!contacts.empty()&&contacts.back().user_id>=id))
                 return{InvalidFriendResponseLocked(),{}};
             contacts.push_back({id,name});
         }
-        return{{true,"contacts loaded"},std::move(contacts),!legacy&&fields[1]=="1",legacy&&count==100};
+        return{{true,"contacts loaded"},std::move(contacts),!legacy&&fields[1]=="1",legacy&&count==100,std::move(keys)};
     }
 
-private:
     IncomingFriendRequestsResult ReadInboxLocked(bool with_request_ids){
         if(!AuthenticatedLocked())return{{false,"not authenticated","invalid_session"},{}};
         if(!Send({with_request_ids?Type::ListPendingFriendRequests:Type::ListIncomingFriendRequests,{session_.token}}))

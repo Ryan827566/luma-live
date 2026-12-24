@@ -42,6 +42,8 @@ struct ContactsResult {
     std::vector<contracts::auth::PublicUserProfile> contacts;
     bool has_more{};
     bool legacy_limit{}; // The old server returned a full, possibly truncated list.
+    // Matches contacts by position. Empty for read-only compatibility lists.
+    std::vector<std::int64_t> relationship_ids;
 };
 
 class IAccountService {
@@ -71,6 +73,8 @@ public:
     virtual OperationResult DecideFriendRequest(std::string sender_id, std::int64_t request_id, bool accept) = 0;
     // The cursor is the last visible user ID. An empty value restarts from the beginning.
     virtual ContactsResult ListContacts(std::string_view after_id = {}) = 0;
+    virtual ContactsResult ListManagedContacts(std::string_view after_id = {}) = 0;
+    virtual OperationResult RemoveContact(std::string peer_id, std::int64_t relationship_id) = 0;
     virtual OperationResult UpdateProfile(std::string username,std::string email,std::string display_name,std::string avatar_url) = 0;
     virtual OperationResult DeleteAccount() = 0;
 
