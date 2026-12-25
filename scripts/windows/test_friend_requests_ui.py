@@ -1,10 +1,12 @@
-"""Exercise real Win32 friend requests and contacts on a private loopback fixture (Windows, Python 3.12+)."""
+"""Exercise real Win32 friend requests, contacts and call invites on a private loopback fixture."""
 import argparse
 import ctypes
 from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
+from select import select as wait_sockets
 import socket
 import subprocess
 import sys
@@ -43,6 +45,12 @@ EXPECTED = (
     'navigation_discards_confirmation', 'removal_storage_error_preserves_contact',
     'confirmed_removal_clears_selection', 'recipient_refresh_empty_after_removal',
     'sender_refresh_keeps_all_other_contacts', 'reapply_after_removal', 'new_request_pending_only',
+    'call_pair_reaccepted', 'invite_requires_current_selection', 'removal_prompt_blocks_invite',
+    'invite_storage_failure_stays_offline', 'sender_prepares_call', 'sender_reopens_same_invite',
+    'sender_logout_clears_call', 'recipient_refresh_shows_incoming_only',
+    'recipient_opens_same_room_distinct_alias', 'recipient_logout_clears_call',
+    'removed_contact_cannot_reopen', 'new_relationship_has_no_old_invite',
+    'new_invite_uses_fresh_room_and_alias', 'no_signaling_connection',
 )
 
 
@@ -78,9 +86,9 @@ def exercise(process, server, sender, recipient, report, stage, passed):
         return ui.text(control(i))
 
     request_list, accept, reject = 2178, 2179, 2180
-    contact_list, remove, confirm, cancel = 2181, 2182, 2166, 2167
+    contact_list, remove, invite, confirm, cancel = 2181, 2182, 2183, 2166, 2167
     controls = (2100, 2120, 2121, 2160, 2161, 2163, 2164, 2165, request_list, accept, reject,
-                contact_list, remove, confirm, cancel)
+                contact_list, remove, invite, confirm, cancel)
     ui.wait(lambda: all(ui.owned(control(i)) for i in controls))
 
     def click(button):
@@ -119,7 +127,7 @@ def exercise(process, server, sender, recipient, report, stage, passed):
         assert not any(value in shown for value in values), 'Stale account information'
         for picker in (request_list, contact_list):
             assert ui.message(control(picker), 0x146) == 0  # CB_GETCOUNT
-        assert all(not visible(i) or not enabled(i) for i in (accept, reject, remove))
+        assert all(not visible(i) or not enabled(i) for i in (accept, reject, remove, invite))
         assert not visible(confirm) and not visible(cancel)
 
     def logout():
@@ -203,9 +211,10 @@ def exercise(process, server, sender, recipient, report, stage, passed):
         assert ui.message(control(contact_list), 0x146) == count
         assert ctypes.c_int(ui.message(control(contact_list), 0x147)).value == -1
         assert visible(remove) and read(remove) == 'Remove contact' and not enabled(remove)
+        assert visible(invite) and read(invite) == 'Invite to call' and not enabled(invite)
         assert not visible(confirm) and not visible(cancel)
 
-    def refresh_contacts(peer=None):
+    def refresh_contacts(peer=None, prefix=''):
         click(2160)
         done('Contacts refreshed. Page 1.')
         assert visible(2164) and not enabled(2161)
@@ -219,7 +228,7 @@ def exercise(process, server, sender, recipient, report, stage, passed):
                 name, other, other_name = SENDER[2], recipient, RECIPIENT[2]
             else:
                 name, other, other_name = RECIPIENT[2], sender, SENDER[2]
-            assert read(2164) == name + '\r\nUser ID\r\n' + peer
+            assert read(2164) == prefix + name + '\r\nUser ID\r\n' + peer
             public_only(peer, name, other, other_name)
 
     def contacts(peer=None):
@@ -235,7 +244,7 @@ def exercise(process, server, sender, recipient, report, stage, passed):
         assert visible(2163) and read(2163) == 'Remove contact ' + peer + '?'
         assert all(visible(i) and enabled(i) for i in (confirm, cancel))
         assert read(confirm) == 'Confirm' and read(cancel) == 'Cancel'
-        assert not enabled(contact_list) and not enabled(remove)
+        assert not enabled(contact_list) and not enabled(remove) and not enabled(invite)
 
     def stale_confirm_ignored():
         assert not visible(confirm) and not visible(cancel)
@@ -574,6 +583,193 @@ def exercise(process, server, sender, recipient, report, stage, passed):
     contacts()
     logout()
     passed()
+
+    # Compare temporary room and participant IDs in memory only. Never send
+    # Join, Dial or any capture command. A passive listener catches even a
+    # short-lived connection attempt to the configured TCP signaling endpoint.
+    def studio(i):
+        handle = ui.u.GetDlgItem(window, i)
+        assert ui.owned(handle)
+        return handle
+
+    join, host, room, identity = map(studio, (114, 115, 116, 118))
+    original_room = 'fixture-manual-room'
+    default_alias = f'studio-{process.pid}'
+    incoming, outgoing = '[Incoming call] ', '[Invite sent] '
+    page, index = divmod(rows.index((recipient, RECIPIENT[2])), 100)
+
+    def load_sender_page(prefix=''):
+        expected = [(peer, prefix + name if peer == recipient else name) for peer, name in rows]
+        click(2160)
+        check_page(1, expected)
+        if page:
+            click(2161)
+            check_page(2, expected)
+
+    def choose_invitee(peer, name, position=0, prefix=''):
+        select(position, contact_list)
+        assert read(contact_list) == prefix + name + '  (' + peer + ')'
+        assert visible(invite) and enabled(invite)
+        assert read(invite) == ('Open invite' if prefix else 'Invite to call')
+
+    def ignored_invite():
+        notice = read(2163)
+        ui.message(panel, 0x111, invite, control(invite))
+        assert visible(2160) and enabled(2160) and read(2163) == notice
+        assert ui.text(room) == original_room and ui.text(identity) == default_alias
+
+    def open_invite():
+        click(invite)
+        ui.wait(lambda: not ui.u.IsWindowVisible(panel) and ui.u.IsWindowVisible(join))
+        no_accounts()
+        assert not wait_sockets([probe], [], [], .3)[0], 'Unexpected signaling connection'
+        assert ui.u.IsWindowVisible(host) and ui.text(host) == endpoint
+        assert all(ui.u.IsWindowVisible(h) and ui.u.IsWindowEnabled(h) for h in (join, room, identity))
+        assert ui.text(join) == 'Join room' and ui.message(studio(119), 0x146) == 0
+        assert all(not ui.u.IsWindowEnabled(studio(i)) for i in (120, 121, 122, 123, 125))
+        assert [ui.text(studio(i)) for i in (101, 102, 124)] == ['Start camera', 'Start microphone', 'Share screen']
+        values = ui.text(room), ui.text(identity)
+        assert all(re.fullmatch('[0-9a-f]{32}', value) for value in values)
+        assert len({sender, recipient, *values}) == 4
+        ui.message(window, 0x111, 129)
+        ui.wait(lambda: visible(2164))
+        contacts_cleared()
+        return values
+
+    def check_restored():
+        assert ui.text(room) == original_room and ui.text(identity) == default_alias
+        assert ui.text(host) == endpoint and ui.text(join) == 'Join room'
+
+    with socket.socket() as probe:
+        probe.bind(('127.0.0.1', 0))
+        probe.listen(1)
+        endpoint = f'127.0.0.1:{probe.getsockname()[1]}'
+        stage('call_pair_reaccepted')
+        login(RECIPIENT, recipient)
+        inbox(False)
+        decide(accept, 'Friend request accepted.')
+        contacts(sender)
+        logout()
+        login(SENDER, sender)
+        ui.message(window, 0x111, 117)  # Video calls
+        if not ui.u.IsWindowVisible(host):
+            ui.message(window, 0x111, 128)  # Connection settings
+        assert ui.u.IsWindowVisible(host)
+        ui.put(host, endpoint)
+        ui.put(room, original_room)
+        check_restored()
+        ui.message(window, 0x111, 128)
+        assert not ui.u.IsWindowVisible(host)  # The invitation must reveal it again.
+        ui.message(window, 0x111, 129)
+        select(3)
+        contacts_cleared()
+        load_sender_page()
+        passed()
+
+        stage('invite_requires_current_selection')
+        ignored_invite()
+        choose_invitee(recipient, RECIPIENT[2], index)
+        # A native combo selection that no longer matches the selected row
+        # must not target either user, even if WM_COMMAND is delivered.
+        other = 0 if index else 1
+        assert ui.message(control(contact_list), 0x14E, other) == other
+        ignored_invite()
+        load_sender_page()
+        passed()
+        stage('removal_prompt_blocks_invite')
+        start_removal(recipient, RECIPIENT[2], index)
+        ignored_invite()
+        click(cancel)
+        assert enabled(invite) and read(2163) == 'Cancelled.'
+        passed()
+        stage('invite_storage_failure_stays_offline')
+        storage('reject-storage')
+        try:
+            click(invite)
+            done('Could not open call invite. Refresh to try again.')
+            contacts_cleared()
+            check_restored()
+        finally:
+            storage('accept-storage')
+        load_sender_page()
+        passed()
+
+        stage('sender_prepares_call')
+        choose_invitee(recipient, RECIPIENT[2], index)
+        shared_room, sender_alias = open_invite()
+        passed()
+        stage('sender_reopens_same_invite')
+        # Manually changing the alias cancels local preparation. This ensures
+        # reopening really restores both fields from the same invitation.
+        ui.message(window, 0x111, 117)
+        assert ui.u.IsWindowVisible(identity)
+        ui.put(identity, 'manual-test-alias')
+        assert ui.text(room) == original_room and ui.text(identity) == 'manual-test-alias'
+        ui.message(window, 0x111, 129)
+        contacts_cleared()
+        load_sender_page(outgoing)
+        choose_invitee(recipient, RECIPIENT[2], index, outgoing)
+        assert open_invite() == (shared_room, sender_alias)
+        passed()
+        stage('sender_logout_clears_call')
+        logout()
+        check_restored()
+        passed()
+        stage('recipient_refresh_shows_incoming_only')
+        login(RECIPIENT, recipient)
+        check_restored()
+        select(3)
+        contacts_cleared()
+        refresh_contacts(sender, incoming)
+        choose_invitee(sender, SENDER[2], prefix=incoming)
+        passed()
+        stage('recipient_opens_same_room_distinct_alias')
+        recipient_room, recipient_alias = open_invite()
+        assert recipient_room == shared_room and recipient_alias != sender_alias
+        passed()
+        stage('recipient_logout_clears_call')
+        logout()
+        check_restored()
+        passed()
+
+        stage('removed_contact_cannot_reopen')
+        login(RECIPIENT, recipient)
+        select(3)
+        refresh_contacts(sender, incoming)
+        choose_invitee(sender, SENDER[2], prefix=incoming)
+        assert open_invite() == (shared_room, recipient_alias)
+        refresh_contacts(sender, incoming)
+        start_removal(sender, incoming + SENDER[2])
+        click(confirm)
+        done('Contact removed. Refresh to see your contacts.')
+        contacts_cleared()
+        check_restored()
+        refresh_contacts()
+        ignored_invite()
+        logout()
+        passed()
+        stage('new_relationship_has_no_old_invite')
+        login(SENDER, sender)
+        select(1)
+        find_recipient()
+        send('Friend request sent. Waiting for a response.')
+        logout()
+        login(RECIPIENT, recipient)
+        inbox(False)
+        decide(accept, 'Friend request accepted.')
+        contacts(sender)
+        choose_invitee(sender, SENDER[2])
+        passed()
+        stage('new_invite_uses_fresh_room_and_alias')
+        fresh_room, fresh_alias = open_invite()
+        assert len({shared_room, sender_alias, recipient_alias, fresh_room, fresh_alias}) == 5
+        logout()
+        check_restored()
+        passed()
+        stage('no_signaling_connection')
+        assert not wait_sockets([probe], [], [], .3)[0]
+        passed()
+
     assert ui.owned(window) and ui.u.PostMessageW(window, 0x10, 0, 0)
     assert process.wait(timeout=8) == 0
     report['studio_closed'] = True
@@ -672,6 +868,9 @@ def run(binary, work):
     source = ROOT / 'LumaLive/client/ui/studio-preview/src'
     inputs = (binary, fixture, SCRIPT, Path(ui.__file__), Path(jobs.__file__),
               SCRIPT.with_name('run_account_lookup_ui.py'), source / 'AccountPanel.cpp', source / 'StudioPreview.cpp',
+              source.parent / 'include/AccountPanel.hpp', source.parent / 'include/PreviewCall.hpp',
+              ROOT / 'LumaLive/client/account/include/IAccountService.hpp',
+              ROOT / 'LumaLive/server/auth/include/IAuthStore.hpp',
               source.parent / 'tests/AccountUiFixture.cpp', ROOT / 'LumaLive/client/account/src/AccountService.cpp',
               ROOT / 'LumaLive/shared/contracts/auth/AuthWire.hpp', ROOT / 'LumaLive/server/auth/src/AuthServiceImpl.cpp',
               ROOT / 'LumaLive/server/auth/src/AuthStore.cpp')

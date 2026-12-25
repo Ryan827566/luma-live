@@ -31,7 +31,7 @@ class PreviewCall {
     signaling::TcpSignalingClient signaling_;
     webrtc::WebRtcCallbacks callbacks_;
     contracts::PeerConnectionConfig config_;
-    std::string room_, peer_, remote_, status_;
+    std::string room_, peer_, remote_, status_, expectedPeer_;
     std::string localVideoSource_{"off"}, remoteVideoSource_{"off"};
     std::atomic<bool> localVideoEnabled_{false}, remoteVideoEnabled_{false};
     std::atomic<std::uint64_t> negotiation_{0}, receivedFrames_{0};
@@ -209,6 +209,16 @@ public:
         state_ = CallState::Joining; deadline_ = Clock::now() + std::min(timeout_, std::chrono::milliseconds(3000));
         status_ = "Joining room"; return true;
     }
+    // A contact invitation narrows discovery and incoming calls to its other alias.
+    // The signaling server itself does not authenticate these names.
+    bool StartForContact(const std::string& host, uint16_t port, const std::string& room,
+                         const std::string& peer, const std::string& other,
+                         webrtc::WebRtcCallbacks cb, const contracts::PeerConnectionConfig& config) {
+        if (other.empty() || peer == other || Active()) return false;
+        if (!Start(host, port, room, peer, std::move(cb), config)) return false;
+        expectedPeer_ = other;
+        return true;
+    }
     bool Call(const std::string& target) {
         if (state_ != CallState::Ready || target == peer_ ||
             std::find(participants_.begin(), participants_.end(), target) == participants_.end()) return false;
@@ -303,6 +313,7 @@ public:
                 continue;
             }
             if (m.peer_id == peer_ || m.peer_id.empty()) continue;
+            if (!expectedPeer_.empty() && m.peer_id != expectedPeer_) continue;
             if (m.type == T::PeerJoined) {
                 if (std::find(participants_.begin(), participants_.end(), m.peer_id) == participants_.end()) {
                     participants_.push_back(m.peer_id); std::sort(participants_.begin(), participants_.end());
@@ -423,6 +434,7 @@ public:
         signaling_.Close(); CloseMedia(); ++registration_;
         { std::lock_guard lock(mutex_); events_.clear(); }
         participants_.clear(); seenInvites_.clear(); remote_.clear(); callId_ = 0; started_ = {};
+        expectedPeer_.clear(); room_.clear(); peer_.clear();
         remoteVideoSource_ = "off"; remoteVideoEnabled_ = false;
         state_ = CallState::Offline; status_ = "Offline";
     }

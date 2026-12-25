@@ -53,6 +53,14 @@ target_link_libraries(luma_preview_call_tests PRIVATE luma_client_webrtc luma_cl
 add_test(NAME luma_preview_call_tests COMMAND luma_preview_call_tests)
 set_tests_properties(luma_preview_call_tests PROPERTIES TIMEOUT 60)
 
+add_executable(luma_contact_call_tests tests/ContactCallTests.cpp)
+target_include_directories(luma_contact_call_tests PRIVATE include)
+target_compile_options(luma_contact_call_tests PRIVATE /utf-8)
+target_link_libraries(luma_contact_call_tests PRIVATE luma_client_account luma_auth
+    luma_client_webrtc luma_client_signaling luma_signaling ole32 crypt32 ws2_32)
+add_test(NAME luma_contact_call_tests COMMAND luma_contact_call_tests)
+set_tests_properties(luma_contact_call_tests PROPERTIES TIMEOUT 45)
+
 # Real call/meeting controllers and signaling, with a test-only native RTC
 # implementation that records Initialize config without contacting ICE servers.
 add_executable(luma_preview_rtc_config_tests tests/PreviewRtcConfigTests.cpp)
@@ -247,5 +255,5 @@ set_tests_properties(luma_preview_network_settings_tests PROPERTIES TIMEOUT 20)
 if(TARGET luma_client_verification)
   add_dependencies(luma_client_verification
     luma_preview_network_settings_tests luma_meeting_invitation_tests
-    luma_user_lookup_tests luma_friend_request_store_tests luma_friend_reply_tests)
+    luma_user_lookup_tests luma_friend_request_store_tests luma_friend_reply_tests luma_contact_call_tests)
 endif()

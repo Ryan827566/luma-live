@@ -1,5 +1,6 @@
 #pragma once
 #include <windows.h>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -9,6 +10,9 @@ class AccountPanel {
 public:
     AccountPanel();
     ~AccountPanel();
+    // Both callbacks run on the UI thread. Three empty strings clear a prepared invite.
+    void SetContactCallHandler(std::function<bool()> canOpen,
+        std::function<bool(const std::string&,const std::string&,const std::string&)> prepare);
     void Open(HWND owner);
     void Hide();
     void Place(RECT bounds, UINT dpi);

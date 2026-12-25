@@ -13,6 +13,7 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <string_view>
 #include <thread>
 #include <ctime>
 #include <vector>
@@ -25,7 +26,7 @@ enum class Page { Login, Register, Recovery, Profile, Security, Devices, Service
 enum class Action { None, Connect, Login, Register, RequestReset, Reset, Profile, Logout,
     Refresh, Validate, RequestEmail, VerifyEmail, RequestPhone, VerifyPhone, PhoneCode, PhoneLogin,
     Password, EnableMfa, DisableMfa, Sessions, Revoke, RevokeOthers, Events, Delete,
-    FindUser, SendFriendRequest, IncomingRequests, AcceptRequest, RejectRequest, Contacts, NextContacts, RemoveContact };
+    FindUser, SendFriendRequest, IncomingRequests, AcceptRequest, RejectRequest, Contacts, NextContacts, RemoveContact, OpenContactCall };
 using IncomingRequest = luma::client::account::IncomingFriendRequest;
 using IncomingRequests = std::vector<IncomingRequest>;
 struct ContactPage {
@@ -33,21 +34,35 @@ struct ContactPage {
     std::uint64_t number{}; // Zero until the first page has been loaded.
     bool hasMore{},legacyLimit{};
     std::vector<std::int64_t> relationshipIds;
+    std::vector<std::string> callDirections;
+    std::string_view Direction(size_t index)const{
+        if(callDirections.size()!=users.size()||index>=users.size())return {};
+        return callDirections[index];
+    }
+    const wchar_t* InvitePrefix(size_t index)const{
+        const auto direction=Direction(index);
+        if(direction=="incoming")return UiLabel(L"[通话邀请] ",L"[Incoming call] ");
+        if(direction=="outgoing")return UiLabel(L"[已发出] ",L"[Invite sent] ");
+        return L"";
+    }
     bool CanManage()const{
         return number&&!legacyLimit&&!users.empty()&&relationshipIds.size()==users.size()&&
             std::all_of(relationshipIds.begin(),relationshipIds.end(),[](auto id){return id>0;});
     }
 };
 bool IsContactAction(Action action){return action==Action::Contacts||action==Action::NextContacts;}
+bool IsContactPageAction(Action action){
+    return IsContactAction(action)||action==Action::RemoveContact||action==Action::OpenContactCall;
+}
 bool IsDecision(Action action){return action==Action::AcceptRequest||action==Action::RejectRequest;}
 bool IsLookupAction(Action action){
     return action==Action::FindUser||action==Action::SendFriendRequest||action==Action::IncomingRequests||
-        IsDecision(action)||IsContactAction(action)||action==Action::RemoveContact;
+        IsDecision(action)||IsContactPageAction(action);
 }
 constexpr int TabBase=2100, FieldBase=2120, LabelBase=2140, Primary=2160, Secondary=2161,
     Third=2162, Status=2163, Detail=2164, Mode=2165, Confirm=2166, Cancel=2167, Reveal=2168,
     RegisterLink=2170, RecoveryLink=2171, BackLink=2172, MethodLink=2173, MfaLink=2174, ResetCodeLink=2175, MoreLink=2176, Country=2177,
-    RequestPicker=2178, AcceptRequest=2179, RejectRequest=2180, ContactPicker=2181, RemoveContactButton=2182;
+    RequestPicker=2178, AcceptRequest=2179, RejectRequest=2180, ContactPicker=2181, RemoveContactButton=2182, ContactCallButton=2183;
 std::wstring Wide(const std::string& text) {
     if(text.empty())return {};
     const int n=MultiByteToWideChar(CP_UTF8,0,text.data(),int(text.size()),nullptr,0);
@@ -157,6 +172,7 @@ struct LookupReply {
     IncomingRequests requests;
     std::int64_t requestId{};
     ContactPage contacts;
+    luma::client::account::ContactCallResult call;
 };
 struct Snapshot {
     Action action{};Result result;bool connected{},authenticated{};std::wstring settingsError;
@@ -179,7 +195,9 @@ struct AccountPanel::Impl {
     std::array<HWND,6> fields{},labels{};std::array<bool,6> secrets{};
     HWND primary{},secondary{},third{},status{},detail{},mode{},confirm{},cancel{},reveal{},country{};
     HWND requestPicker{},acceptRequest{},rejectRequest{};
-    HWND contactPicker{},removeContact{};
+    HWND contactPicker{},removeContact{},contactCall{};
+    std::function<bool()> canOpenCall;
+    std::function<bool(const std::string&,const std::string&,const std::string&)> prepareCall;
     std::vector<PhoneRegion> regions;
     std::array<HWND,7> links{};
     std::shared_ptr<Worker> worker{std::make_shared<Worker>()};
@@ -204,7 +222,7 @@ struct AccountPanel::Impl {
     bool IsContactsPage()const{return page==Page::Profile&&section==3;}
     bool IsSocialPage()const{return IsLookupPage()||IsInboxPage()||IsContactsPage();}
     bool MatchesPage(Action action)const{
-        if(IsContactAction(action)||action==Action::RemoveContact)return IsContactsPage();
+        if(IsContactPageAction(action))return IsContactsPage();
         if(action==Action::IncomingRequests||IsDecision(action))return IsInboxPage();
         return IsLookupPage();
     }
@@ -220,12 +238,17 @@ struct AccountPanel::Impl {
         return incomingRequests&&std::any_of(incomingRequests->begin(),incomingRequests->end(),
             [](const IncomingRequest& r){return r.request_id<=0;});
     }
-    bool CanRemoveContact()const{
+    bool HasSelectedContact()const{
         if(!IsContactsPage()||!IsAuthenticated()||!contacts.CanManage()||selectedContact<0||
            size_t(selectedContact)>=contacts.users.size()||
            SendMessageW(contactPicker,CB_GETCURSEL,0,0)!=selectedContact)return false;
         const auto& peer=contacts.users[selectedContact].user_id;
         return !state.profile.user_id.empty()&&peer!=state.profile.user_id&&contracts::auth::wire::valid_lookup_user_id(peer);
+    }
+    bool CanInviteContact()const{
+        if(pending!=Action::None||!canOpenCall||!prepareCall||!HasSelectedContact())return false;
+        const auto direction=contacts.Direction(selectedContact);
+        return direction=="none"||direction=="incoming"||direction=="outgoing";
     }
     void PopulatePicker(HWND picker,size_t count,auto profileAt){
         // Preserve the exact server order. A failed insertion must never shift a decision to another row.
@@ -234,6 +257,7 @@ struct AccountPanel::Impl {
             auto label=Wide(user.display_name);
             if(!label.empty())label+=L"  ";
             label+=L"("+Wide(user.user_id)+L")";
+            if(picker==contactPicker)label.insert(0,contacts.InvitePrefix(i));
             if(SendMessageW(picker,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(label.c_str()))!=LRESULT(i)){
                 SendMessageW(picker,CB_RESETCONTENT,0,0);break;
             }
@@ -259,7 +283,8 @@ struct AccountPanel::Impl {
         if(!window)return;
         if(contactPicker){
             SendMessageW(contactPicker,CB_RESETCONTENT,0,0);
-            EnableWindow(contactPicker,FALSE);EnableWindow(removeContact,FALSE);
+            EnableWindow(contactPicker,FALSE);EnableWindow(removeContact,FALSE);EnableWindow(contactCall,FALSE);
+            SetWindowTextW(contactCall,UiLabel(L"邀请通话",L"Invite to call"));
         }
         if(requestPicker){
             SendMessageW(requestPicker,CB_RESETCONTENT,0,0);
@@ -299,6 +324,7 @@ struct AccountPanel::Impl {
         SetAccessibleName(rejectRequest,UiLabel(L"拒绝所选好友申请",L"Reject selected friend request"));
         contactPicker=Make(ContactPicker,L"COMBOBOX",L"",WS_TABSTOP|CBS_DROPDOWNLIST|CBS_OWNERDRAWFIXED|CBS_HASSTRINGS|WS_VSCROLL);
         UiTheme::InstallCombo(contactPicker);SetAccessibleName(contactPicker,UiLabel(L"选择本页联系人",L"Select a contact on this page"));
+        contactCall=Button(ContactCallButton,UiLabel(L"邀请通话",L"Invite to call"));
         removeContact=Button(RemoveContactButton,UiLabel(L"解除好友关系",L"Remove contact"));
         detail=Make(Detail,L"EDIT",L"",WS_TABSTOP|ES_MULTILINE|ES_READONLY|ES_AUTOVSCROLL|WS_VSCROLL|WS_BORDER);UiTheme::InstallEdit(detail);SetAccessibleName(detail,UiLabel(L"账户详情",L"Account details"));
         status=Make(Status,L"STATIC",L"",SS_LEFT|SS_NOPREFIX);confirm=Button(Confirm,UiLabel(L"确认操作",L"Confirm"));cancel=Button(Cancel,UiLabel(L"取消",L"Cancel"));
@@ -329,7 +355,7 @@ struct AccountPanel::Impl {
         for(auto tab:tabs)ShowWindow(tab,state.authenticated?SW_SHOW:SW_HIDE);
         for(auto link:links)ShowWindow(link,SW_HIDE);
         for(auto h:{requestPicker,acceptRequest,rejectRequest})ShowWindow(h,IsInboxPage()?SW_SHOW:SW_HIDE);
-        for(auto h:{contactPicker,removeContact})ShowWindow(h,IsContactsPage()?SW_SHOW:SW_HIDE);
+        for(auto h:{contactPicker,contactCall,removeContact})ShowWindow(h,IsContactsPage()?SW_SHOW:SW_HIDE);
         ShowWindow(status,statusText.empty()?SW_HIDE:SW_SHOW);
         ShowWindow(detail,state.authenticated?SW_SHOW:SW_HIDE);
         auto setModes=[&](std::initializer_list<const wchar_t*> names){SendMessageW(mode,CB_RESETCONTENT,0,0);for(auto name:names)SendMessageW(mode,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(name));SendMessageW(mode,CB_SETCURSEL,section,0);ShowWindow(mode,SW_SHOW);};
@@ -390,8 +416,9 @@ struct AccountPanel::Impl {
     void RefreshDetail(){
         std::wstring text;
         SetAccessibleName(detail,IsSocialPage()?SocialCaption():UiLabel(L"账户详情",L"Account details"));
-        auto appendUser=[&](const contracts::auth::PublicUserProfile& user){
+        auto appendUser=[&](const contracts::auth::PublicUserProfile& user,const wchar_t* prefix=L""){
             if(!text.empty())text+=L"\r\n\r\n";
+            text+=prefix;
             text+=user.display_name.empty()?UiLabel(L"未设置显示名称",L"No display name"):Wide(user.display_name);
             text+=L"\r\n";text+=UiLabel(L"用户 ID",L"User ID");text+=L"\r\n"+Wide(user.user_id);
         };
@@ -413,7 +440,7 @@ struct AccountPanel::Impl {
             if(!IsAuthenticated()||!contacts.number)text=UiLabel(L"点击刷新，查看你的联系人。",L"Refresh to see your contacts.");
             else if(contacts.users.empty())text=contacts.number==1?UiLabel(L"暂无联系人。",L"No contacts yet."):
                 UiLabel(L"没有更多联系人。刷新可返回第一页。",L"No more contacts. Refresh to return to the first page.");
-            else for(const auto& contact:contacts.users)appendUser(contact);
+            else for(size_t i=0;i<contacts.users.size();++i)appendUser(contacts.users[i],contacts.InvitePrefix(i));
         }else if(state.authenticated){text=Wide(state.profile.display_name)+L"\r\n"+Wide(state.profile.email)+L"\r\n\r\n";
             if(page==Page::Profile&&!state.profile.user_id.empty())text+=std::wstring(UiLabel(L"用户 ID",L"User ID"))+L"\r\n"+Wide(state.profile.user_id)+L"\r\n\r\n";
             text+=state.security.email_verified?UiLabel(L"邮箱已验证",L"Email verified"):UiLabel(L"邮箱未验证",L"Email not verified");text+=L"\r\n";
@@ -492,7 +519,11 @@ struct AccountPanel::Impl {
             Move(labels[0],formX,statusY,formWidth,20);
             const auto picker=IsContactsPage()?contactPicker:requestPicker;
             Move(picker,formX,statusY+22,formWidth,210);UiTheme::SetComboDpi(picker,dpi);
-            if(IsContactsPage())Move(removeContact,formX,statusY+70,formWidth,36);
+            if(IsContactsPage()){
+                Move(contactCall,formX,statusY+70,stackButtons?formWidth:half,36);
+                if(stackButtons){statusY+=44;Move(removeContact,formX,statusY+70,formWidth,36);}
+                else Move(removeContact,formX+half+8,statusY+70,half,36);
+            }
             else{Move(acceptRequest,formX,statusY+70,half,36);Move(rejectRequest,formX+half+8,statusY+70,half,36);}
             statusY+=118;
         }
@@ -522,7 +553,11 @@ struct AccountPanel::Impl {
         EnableWindow(acceptRequest,canDecide);EnableWindow(rejectRequest,canDecide);
         const bool canSelect=!busy&&pending==Action::None&&IsContactsPage()&&IsAuthenticated()&&
             contacts.CanManage()&&SendMessageW(contactPicker,CB_GETCOUNT,0,0)==LRESULT(contacts.users.size());
-        EnableWindow(contactPicker,canSelect);EnableWindow(removeContact,canSelect&&CanRemoveContact());
+        EnableWindow(contactPicker,canSelect);EnableWindow(removeContact,canSelect&&HasSelectedContact());
+        EnableWindow(contactCall,canSelect&&CanInviteContact());
+        const auto direction=contacts.Direction(selectedContact);
+        SetWindowTextW(contactCall,direction=="incoming"||direction=="outgoing"?
+            UiLabel(L"打开邀请",L"Open invite"):UiLabel(L"邀请通话",L"Invite to call"));
         for(auto h:links)EnableWindow(h,!busy);
         if(pending!=Action::None)EnableWindow(mode,FALSE);
         if(validating)EnableWindow(reveal,TRUE);
@@ -565,9 +600,18 @@ struct AccountPanel::Impl {
                 if(!CanSendRequest())return;
             }else if(IsDecision(action)){
                 if(!SelectedRequest())return;
+            }else if(action==Action::OpenContactCall){
+                if(!CanInviteContact()||!IsWindowEnabled(contactCall))return;
+                if(!canOpenCall()){
+                    Notice(UiLabel(L"当前无法打开通话，请结束正在进行的通话或会议后重试。",
+                        L"Cannot open a call now. End any active call or meeting and try again."),true);
+                    return;
+                }
+                contactId=contacts.users[selectedContact].user_id;
+                relationshipId=contacts.relationshipIds[selectedContact];
             }else if(action==Action::RemoveContact){
                 // Freeze the selected row while the prompt is open. Changing pages clears both.
-                if(!CanRemoveContact()){if(confirmed)HideLookup();return;}
+                if(!HasSelectedContact()){if(confirmed)HideLookup();return;}
                 contactId=contacts.users[selectedContact].user_id;
                 if(!confirmed){
                     if(pending!=Action::None)return;
@@ -596,7 +640,7 @@ struct AccountPanel::Impl {
         pending=Action::None;ShowWindow(confirm,SW_HIDE);ShowWindow(cancel,SW_HIDE);Enable();
         std::array<std::string,6> values;for(int i=0;i<6;++i)values[i]=UiUtf8(Text(fields[i]).c_str());
         if(action==Action::SendFriendRequest)values[0]=foundUser->user_id;
-        if(IsContactAction(action)||action==Action::RemoveContact)values[0]=std::move(contactId);
+        if(IsContactPageAction(action))values[0]=std::move(contactId);
         std::int64_t requestId{};
         if(IsDecision(action)){
             const auto* selected=SelectedRequest();if(!selected)return;
@@ -676,10 +720,13 @@ struct AccountPanel::Impl {
                 case Action::AcceptRequest:case Action::RejectRequest:
                     result=s.DecideFriendRequest(values[0],requestId,action==Action::AcceptRequest);break;
                 case Action::Contacts:case Action::NextContacts:{
-                    auto list=s.ListManagedContacts(values[0]);result=std::move(list.result);
-                    if(result.success)out.lookup.contacts={std::move(list.contacts),requestedPage,list.has_more,list.legacy_limit,std::move(list.relationship_ids)};
+                    auto list=s.ListCallContacts(values[0]);result=std::move(list.result);
+                    if(result.success)out.lookup.contacts={std::move(list.contacts),requestedPage,list.has_more,list.legacy_limit,std::move(list.relationship_ids),std::move(list.call_directions)};
                     break;
                 }
+                case Action::OpenContactCall:
+                    out.lookup.call=s.OpenContactCall(values[0],relationshipId);
+                    result=std::move(out.lookup.call.result);break;
                 case Action::RemoveContact:result=s.RemoveContact(values[0],relationshipId);break;
                 case Action::Logout:result=s.Logout();s.Stop();result={true,{}};break;
                 case Action::Refresh:result=s.RefreshSession();break;
@@ -738,6 +785,8 @@ struct AccountPanel::Impl {
             const auto* selected=SelectedRequest();
             return selected&&selected->request_id==data.requestId&&selected->sender.user_id==data.target;
         }
+        if(action==Action::OpenContactCall)
+            return CanInviteContact()&&contacts.users[selectedContact].user_id==data.target;
         if(!IsLookupPage())return true;
         if(data.target!=UiUtf8(Text(fields[0]).c_str()))return false;
         if(action==Action::SendFriendRequest)return CanSendRequest();
@@ -786,11 +835,20 @@ struct AccountPanel::Impl {
         if(success&&state.authenticated&&(action==Action::Login||action==Action::PhoneLogin)){page=Page::Profile;section=0;Configure();if(IsWindowVisible(window))SetFocus(fields[0]);}
         else if((success&&(action==Action::Register||action==Action::Reset||action==Action::Password||action==Action::Logout||action==Action::Delete))||(wasAuthenticated&&!state.authenticated)){page=Page::Login;section=0;showMfa=false;showMethods=false;resetCode=false;phoneChallenge.clear();verifyChallenge.clear();Configure();if(IsWindowVisible(window))SetFocus(fields[0]);}
         else if(success&&(action==Action::Profile||action==Action::Connect||action==Action::Refresh||action==Action::DisableMfa||action==Action::VerifyEmail||action==Action::VerifyPhone||action==Action::Revoke||action==Action::RevokeOthers||action==Action::Sessions)){if(page==Page::Devices||action==Action::DisableMfa)Configure();else RefreshDetail();}
+        // A confirmed removal also invalidates a prepared call if the user left this page.
+        if(success&&action==Action::RemoveContact&&prepareCall)prepareCall({},{},{});
         if(IsLookupAction(action)&&!currentLookupReply&&IsAuthenticated()){
             if(IsSocialPage())Notice(L"");
         }else if(success){
             if(action==Action::SendFriendRequest)Notice(FriendRequestLabel(requestStatus));
             else if(action==Action::FindUser)Notice(foundUser?SuccessLabel(action):L"");
+            else if(action==Action::OpenContactCall){
+                // A call may have started while the invitation was in flight.
+                const auto& call=lookup.call;
+                Notice(L"");
+                if(!canOpenCall()||!prepareCall(call.room,call.own_alias,call.other_alias))
+                    Notice(UiLabel(L"通话邀请已就绪，请稍后刷新联系人再打开。",L"Call invite ready. Refresh contacts to open it later."),true);
+            }
             else if(IsContactAction(action)){
                 std::wstring notice=SuccessLabel(action);
                 notice+=UiLabel(L"第 ",L" Page ");notice+=std::to_wstring(contacts.number);notice+=UiLabel(L" 页。",L".");
@@ -831,8 +889,10 @@ struct AccountPanel::Impl {
                 Notice(UiLabel(L"请求无效，请刷新后重试。",L"Invalid request. Refresh and try again."),true);
             else if(IsLookupAction(action)&&state.result.code=="unsupported")
                 Notice(UiLabel(L"请升级账户服务后再使用此功能。",L"Upgrade the account service to use this feature."),true);
-            else if(action==Action::RemoveContact&&state.result.code=="contact_not_found")
+            else if((action==Action::RemoveContact||action==Action::OpenContactCall)&&state.result.code=="contact_not_found")
                 Notice(UiLabel(L"好友关系已变更，请刷新后重试。",L"Contact changed. Refresh to try again."),true);
+            else if(action==Action::OpenContactCall&&state.result.code=="storage_failed")
+                Notice(UiLabel(L"未能打开通话邀请，请刷新后重试。",L"Could not open call invite. Refresh to try again."),true);
             else if(action==Action::RemoveContact&&state.result.code=="storage_failed")
                 Notice(UiLabel(L"未能解除好友关系，请刷新后重试。",L"Could not remove contact. Refresh to try again."),true);
             else if(IsContactAction(action)&&state.result.code=="storage_failed")
@@ -921,6 +981,7 @@ struct AccountPanel::Impl {
                 return 0;
             }
             if(HIWORD(w)!=BN_CLICKED)return 0;
+            if(id==ContactCallButton){Start(Action::OpenContactCall);return 0;}
             if(id==RemoveContactButton){Start(Action::RemoveContact);return 0;}
             if(id==AcceptRequest||id==RejectRequest){Start(id==AcceptRequest?Action::AcceptRequest:Action::RejectRequest);return 0;}
             if(id==Primary)Start(first==Action::None&&!state.authenticated?second:first);if(id==Secondary)Start(second);if(id==Third)Start(thirdAction);if(id==Confirm)Start(pending,true);if(id==Cancel)CancelPending();
@@ -938,6 +999,11 @@ struct AccountPanel::Impl {
 };
 AccountPanel::AccountPanel():impl_(std::make_unique<Impl>()){}
 AccountPanel::~AccountPanel()=default;
+void AccountPanel::SetContactCallHandler(std::function<bool()> canOpen,
+    std::function<bool(const std::string&,const std::string&,const std::string&)> prepare){
+    impl_->canOpenCall=std::move(canOpen);impl_->prepareCall=std::move(prepare);
+    if(impl_->window)impl_->Enable();
+}
 void AccountPanel::Open(HWND owner){impl_->Open(owner);}
 void AccountPanel::Hide(){if(impl_->window){impl_->HideLookup();ShowWindow(impl_->window,SW_HIDE);}}
 void AccountPanel::Place(RECT bounds,UINT dpi){if(impl_->dpi!=dpi){impl_->dpi=dpi;impl_->Fonts();}MoveWindow(impl_->window,bounds.left,bounds.top,bounds.right-bounds.left,bounds.bottom-bounds.top,TRUE);impl_->Layout();}
