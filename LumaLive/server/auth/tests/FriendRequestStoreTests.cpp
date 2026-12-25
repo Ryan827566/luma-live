@@ -327,10 +327,16 @@ void ContactRemoval(Accounts& accounts, IAuthStore& peer) {
     Check(Send(first, ab) == Outcome::Created, "send before removal");
     const auto original = Inbox(peer, b, {ab}).front();
     const auto id = original.request_id;
+    bool found=true;
+    Check(peer.HasContact(a,b,id,found).IsOk()&&!found,"pending contact lookup");
     Remove(first, a, b, id, false);
     Remove(peer, b, a, id, false);
     Inbox(first, b, {original});
     Check(Decide(peer, original, true) == Decision::Accepted, "accept before removal");
+    Check(first.HasContact(a,b,id,found).IsOk()&&found,"forward lookup");
+    Check(peer.HasContact(b,a,id,found).IsOk()&&found,"reverse lookup");
+    Check(peer.HasContact(c,b,id,found).IsOk()&&!found,"different pair lookup");
+    Check(!peer.HasContact(a,a,id,found).IsOk()&&!found,"self lookup");
     Remove(peer, c, b, id, false);
     Remove(first, a, c, id, false);
     Remove(first, a, b, other.request_id, false);
@@ -339,6 +345,7 @@ void ContactRemoval(Accounts& accounts, IAuthStore& peer) {
     Check(ContactPage(first, a, {}, {b}, false) == RelationshipIds{id}, "sender relationship ID");
 
     Remove(first, a, b, id, true);
+    Check(peer.HasContact(b,a,id,found).IsOk()&&!found,"removed contact lookup");
     Remove(peer, b, a, id, false);
     Contacts(peer, a, {});
     Contacts(first, b, {c});

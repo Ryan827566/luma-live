@@ -206,6 +206,22 @@ public:
         return shared::contracts::Result::Ok();
     }
 
+    shared::contracts::Result HasContact(std::string_view user_id,std::string_view peer_id,
+        std::int64_t relationship_id,bool& found) override {
+        std::lock_guard lock(mutex_);
+        found=false;
+        if(!opened_)return shared::contracts::Result::Failure(
+            shared::contracts::ErrorCode::InvalidState,"auth store is not open");
+        if(!ValidFriendPair(user_id,peer_id)||relationship_id<=0)return shared::contracts::Result::Failure(
+            shared::contracts::ErrorCode::InvalidArgument,"invalid contact lookup");
+        found=std::any_of(friend_requests_.begin(),friend_requests_.end(),[=](const FriendLink& link){
+            const auto& r=link.request;
+            return link.accepted&&r.request_id==relationship_id&&
+                ((r.sender_id==user_id&&r.recipient_id==peer_id)||(r.sender_id==peer_id&&r.recipient_id==user_id));
+        });
+        return shared::contracts::Result::Ok();
+    }
+
     shared::contracts::Result RemoveContact(
         std::string_view user_id,std::string_view peer_id,
         std::int64_t relationship_id,bool& removed) override {
@@ -634,6 +650,26 @@ public:
             ids.push_back(Value(result,row,0));
             if(relationship_ids)relationship_ids->push_back(Int64Value(result,row,1));
         }
+        return shared::contracts::Result::Ok();
+    }
+
+    shared::contracts::Result HasContact(std::string_view user_id,std::string_view peer_id,
+        std::int64_t relationship_id,bool& found) override {
+        std::lock_guard lock(mutex_);
+        found=false;
+        if(auto r=CheckOpenLocked();!r.IsOk())return r;
+        if(!ValidFriendPair(user_id,peer_id)||relationship_id<=0)return shared::contracts::Result::Failure(
+            shared::contracts::ErrorCode::InvalidArgument,"invalid contact lookup");
+        static constexpr const char* sql=
+            "SELECT 1 FROM luma_auth_friend_requests WHERE accepted AND request_id=$3 "
+            "AND ((sender_id=$1 AND recipient_id=$2) OR (sender_id=$2 AND recipient_id=$1))";
+        const std::string user(user_id),peer(peer_id),id=std::to_string(relationship_id);
+        const char* params[]={user.c_str(),peer.c_str(),id.c_str()};
+        PGresult* result=api_.PQexecParams(connection_,sql,3,nullptr,params,nullptr,nullptr,0);
+        if(!result)return FailureLocked("PostgreSQL contact lookup failed");
+        ResultGuard guard{api_,result};
+        if(api_.PQresultStatus(result)!=PGRES_TUPLES_OK)return ResultErrorLocked(result);
+        found=api_.PQntuples(result)==1;
         return shared::contracts::Result::Ok();
     }
 

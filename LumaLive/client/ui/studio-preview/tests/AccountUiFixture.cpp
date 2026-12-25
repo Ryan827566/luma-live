@@ -109,6 +109,13 @@ public:
         }
         return delegate->ListContactPage(id,after,ids,more,keys);
     }
+    shared::contracts::Result HasContact(std::string_view id,std::string_view peer,
+        std::int64_t key,bool& found)override{
+        found=false;
+        if(mailbox->rejectStorage)return shared::contracts::Result::Failure(
+            shared::contracts::ErrorCode::Internal,"fixture storage rejection");
+        return delegate->HasContact(id,peer,key,found);
+    }
     shared::contracts::Result RemoveContact(std::string_view id,std::string_view peer,
         std::int64_t key,bool& removed)override{
         removed=false;

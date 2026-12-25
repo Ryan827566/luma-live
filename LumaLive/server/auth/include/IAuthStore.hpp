@@ -98,6 +98,11 @@ public:
         std::vector<std::string>& ids, bool& has_more,
         std::vector<std::int64_t>* relationship_ids = nullptr) = 0;
 
+    // An exact accepted relationship, independent of the visible page.
+    virtual shared::contracts::Result HasContact(
+        std::string_view user_id, std::string_view peer_id,
+        std::int64_t relationship_id, bool& found) = 0;
+
     // Either party can remove only this accepted request. A stale ID is a no-op.
     virtual shared::contracts::Result RemoveContact(
         std::string_view user_id, std::string_view peer_id,
