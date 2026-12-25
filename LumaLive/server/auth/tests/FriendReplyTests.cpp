@@ -116,6 +116,11 @@ void Exercise(const char* name,Type operation,std::string response,Check check){
         socket.Write(encode({Type::LoginOk,{"test-access","test-refresh","sid","device","Test",
             "me","fixture","fixture@example.invalid","Me","4102444800","4102444800"}}),deadline);
         auto request=socket.Read(deadline);
+        if(operation==Type::ListManagedContacts&&request.type==Type::ListCallContacts){
+            Require(request.fields==Fields{"test-access",""},"unexpected call contacts cursor");
+            socket.Write(encode({Type::Error,{"unsupported","old server"}}),deadline);
+            request=socket.Read(deadline);
+        }
         if(operation==Type::ListContactPage&&request.type==Type::ListManagedContacts){
             Require(request.fields==Fields{"test-access","cursor"},"managed fallback lost cursor");
             socket.Write(encode({Type::Error,{"unsupported","old server"}}),deadline);
@@ -128,8 +133,8 @@ void Exercise(const char* name,Type operation,std::string response,Check check){
             request=socket.Read(deadline);
         }
         const Fields expected=operation==Send?Fields{"test-access","target"}:
-            operation==Type::RemoveContact?Fields{"test-access","target","7"}:
-            operation==Type::ListManagedContacts?Fields{"test-access",""}:
+            (operation==Type::OpenContactCall||operation==Type::RemoveContact)?Fields{"test-access","target","7"}:
+            (operation==Type::ListCallContacts||operation==Type::ListManagedContacts)?Fields{"test-access",""}:
             operation==Type::ListContactPage?Fields{"test-access","cursor"}:
             operation==Type::DecideFriendRequest?Fields{"test-access","target","7","accept"}:Fields{"test-access"};
         Require(request.type==operation&&request.fields==expected,"unexpected request fields");
@@ -155,6 +160,14 @@ void Reject(const char* name,Type operation,const std::string& response){
             Require(sent.status.empty(),"returned an untrusted status");result=sent.result;
         }else if(operation==Type::DecideFriendRequest){
             result=client.DecideFriendRequest("target",7,true);
+        }else if(operation==Type::OpenContactCall){
+            const auto call=client.OpenContactCall("target",7);
+            Require(call.room.empty()&&call.own_alias.empty()&&call.other_alias.empty(),"partial invitation");
+            result=call.result;
+        }else if(operation==Type::ListCallContacts){
+            const auto page=client.ListCallContacts();
+            Require(page.contacts.empty()&&page.relationship_ids.empty()&&page.call_directions.empty(),"partial call list");
+            result=page.result;
         }else if(operation==Type::RemoveContact){
             result=client.RemoveContact("target",7);
         }else if(operation==Type::ListManagedContacts){
@@ -236,6 +249,21 @@ int main(){
         Require(setenv("LUMALIVE_AUTH_ENV","test",1)==0&&unsetenv("LUMALIVE_AUTH_TLS_CA_FILE")==0,"test mode");
 #endif
         Controls();
+        Exercise("call-list-fallback",Type::ListManagedContacts,"71|1|0|target|Contact|7",[](IAccountService& client){
+            const auto page=client.ListCallContacts();
+            Require(page.result.success&&page.contacts.size()==1&&page.call_directions.empty()&&
+                page.relationship_ids.front()==7,"older service should provide contacts without calls");
+            client.Stop();
+        });
+        const std::string room(32,'a'),left(32,'b'),right(32,'c');
+        const auto suffix="|"+room+"|"+left+"|"+right;
+        Reject("call-wrong-target",Type::OpenContactCall,"75|someone|7"+suffix);
+        Reject("call-wrong-key",Type::OpenContactCall,"75|target|9"+suffix);
+        Reject("call-equal-peers",Type::OpenContactCall,"75|target|7|"+room+"|"+left+"|"+left);
+        Reject("call-bad-room",Type::OpenContactCall,"75|target|7|bad|"+left+"|"+right);
+        Reject("call-extra-field",Type::OpenContactCall,"75|target|7"+suffix+"|extra");
+        Reject("call-bad-direction",Type::ListCallContacts,"77|1|0|target|Contact|7|unknown");
+        Reject("call-list-no-direction",Type::ListCallContacts,"77|1|0|target|Contact|7");
         Reject("missing-relationship",Type::ListManagedContacts,"71|1|0|a|Name");
         Reject("duplicate-relationship",Type::ListManagedContacts,"71|2|0|a|A|7|b|B|7");
         Reject("zero-relationship",Type::ListManagedContacts,"71|1|0|a|A|0");

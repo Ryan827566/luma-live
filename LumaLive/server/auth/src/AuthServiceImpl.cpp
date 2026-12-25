@@ -279,6 +279,16 @@ struct SessionRecord{
     std::int64_t refresh_expires{0};
 };
 
+struct ContactCallInvite{
+    std::string caller,callee;
+    std::string room,caller_alias,callee_alias;
+    std::int64_t expires;
+
+    bool Matches(std::string_view actor,std::string_view peer)const{
+        return (caller==actor&&callee==peer)||(callee==actor&&caller==peer);
+    }
+};
+
 struct FailureState{
     std::int64_t window_started{0};
     std::uint32_t count{0};
@@ -401,6 +411,7 @@ public:
 
         for(auto& worker:client_threads_)if(worker.thread.joinable())worker.thread.join();
         client_threads_.clear();
+        call_invites_.clear();
 
         {
             std::lock_guard cl(clients_mutex_);
@@ -933,6 +944,14 @@ private:
         return false;
     }
 
+    // Both the relationship check and invite creation run under store_mutex_.
+    // Reopening an invite never changes its caller or its original deadline.
+    void ExpireCallInvitesUnlocked(std::int64_t now){
+        if(last_call_sweep_==now)return;
+        last_call_sweep_=now;
+        std::erase_if(call_invites_,[now](const auto& item){return item.second.expires<=now;});
+    }
+
     Packet FriendRequestReply(const Packet& p,const std::string& user_id){
         using luma::contracts::auth::wire::valid_lookup_display_name;
         using luma::contracts::auth::wire::valid_lookup_user_id;
@@ -945,14 +964,17 @@ private:
         const bool sending=p.type==Type::SendFriendRequest;
         const bool deciding=p.type==Type::DecideFriendRequest;
         const bool removing=p.type==Type::RemoveContact;
-        const bool managed=p.type==Type::ListManagedContacts;
+        const bool opening=p.type==Type::OpenContactCall;
+        const bool with_calls=p.type==Type::ListCallContacts;
+        const bool managed=with_calls||p.type==Type::ListManagedContacts;
         const bool paging=managed||p.type==Type::ListContactPage;
         const bool contacts=paging||p.type==Type::ListContacts;
         const bool include_id=p.type==Type::ListPendingFriendRequests;
-        const auto prefix=removing?"contact-remove|":sending?"friend-send|":deciding?"friend-decide|":contacts?"contacts|":"friend-inbox|";
-        if(TooManyActorRequests(prefix+user_id,sending?10u:30u))
+        const auto prefix=opening?"contact-call|":removing?"contact-remove|":sending?"friend-send|":
+            deciding?"friend-decide|":contacts?"contacts|":"friend-inbox|";
+        if(TooManyActorRequests(prefix+user_id,(sending||opening)?10u:30u))
             return {Type::Error,{"rate_limited","too many friend requests"}};
-        if(p.fields.size()!=((sending||paging)?2u:deciding?4u:removing?3u:1u))
+        if(p.fields.size()!=((sending||paging)?2u:deciding?4u:(removing||opening)?3u:1u))
             return {Type::Error,{"invalid_request","invalid friend request fields"}};
         if(!auth_store_)return failed();
 
@@ -980,7 +1002,7 @@ private:
                 return failed();
             }
 
-            if(deciding||removing){
+            if(deciding||removing||opening){
                 const auto& sender=p.fields[1];
                 const auto& key=p.fields[2];
                 std::int64_t id{};
@@ -989,10 +1011,35 @@ private:
                 if(!valid_lookup_user_id(sender)||sender==user_id||key.empty()||key.front()=='0'||
                    parsed.ec!=std::errc{}||parsed.ptr!=end||id<=0)
                     return {Type::Error,{"invalid_request","invalid relationship or request ID"}};
+                if(opening){
+                    bool found=false;
+                    if(!auth_store_->HasContact(user_id,sender,id,found).IsOk())return failed();
+                    if(!found)return {Type::Error,{"contact_not_found","contact no longer current"}};
+                    const auto now=now_epoch();
+                    ExpireCallInvitesUnlocked(now);
+                    auto it=call_invites_.find(id);
+                    if(it==call_invites_.end()){
+                        // Preserve live rooms when capacity is exhausted.
+                        constexpr std::size_t max_invites=4096;
+                        if(call_invites_.size()>=max_invites)
+                            return {Type::Error,{"rate_limited","too many active calls"}};
+                        ContactCallInvite invite{user_id,sender,make_id(),make_id(),make_id(),now+10*60};
+                        if(invite.room==invite.caller_alias||invite.room==invite.callee_alias||
+                           invite.caller_alias==invite.callee_alias)return failed();
+                        it=call_invites_.emplace(id,std::move(invite)).first;
+                    }
+                    const auto& invite=it->second;
+                    if(!invite.Matches(user_id,sender))return failed();
+                    const bool caller=invite.caller==user_id;
+                    return {Type::ContactCall,{sender,key,invite.room,
+                        caller?invite.caller_alias:invite.callee_alias,
+                        caller?invite.callee_alias:invite.caller_alias}};
+                }
                 if(removing){
                     bool removed=false;
                     if(!auth_store_->RemoveContact(user_id,sender,id,removed).IsOk())return failed();
                     if(!removed)return {Type::Error,{"contact_not_found","contact no longer current"}};
+                    call_invites_.erase(id);
                     return {Type::ContactRemoved,{sender,key}};
                 }
                 const auto& decision=p.fields[3];
@@ -1017,6 +1064,7 @@ private:
                 if(!auth_store_->ListContactPage(user_id,after,ids,more,managed?&keys:nullptr).IsOk()||
                    (managed&&keys.size()!=ids.size())||
                    ids.size()>100||(more&&ids.size()!=100))return failed();
+                if(with_calls)ExpireCallInvitesUnlocked(now_epoch());
                 std::vector<std::string> fields{std::to_string(ids.size())};
                 if(paging)fields.push_back(more?"1":"0");
                 std::unordered_set<std::int64_t> seen;
@@ -1032,8 +1080,16 @@ private:
                         if(keys[i]<=0||!seen.insert(keys[i]).second)return failed();
                         fields.push_back(std::to_string(keys[i]));
                     }
+                    if(with_calls){
+                        const auto invite=call_invites_.find(keys[i]);
+                        if(invite==call_invites_.end()||!invite->second.Matches(user_id,id))
+                            fields.push_back("none");
+                        else fields.push_back(invite->second.caller==user_id?"outgoing":"incoming");
+                    }
                 }
-                return {managed?Type::ManagedContacts:paging?Type::ContactPage:Type::Contacts,std::move(fields)};
+                const auto reply=with_calls?Type::CallContacts:managed?Type::ManagedContacts:
+                    paging?Type::ContactPage:Type::Contacts;
+                return {reply,std::move(fields)};
             }
 
             std::vector<FriendRequestRecord> requests;
@@ -1455,6 +1511,8 @@ private:
         case Type::DecideFriendRequest:
         case Type::ListContacts:
         case Type::ListManagedContacts:
+        case Type::ListCallContacts:
+        case Type::OpenContactCall:
         case Type::RemoveContact:
         case Type::ListContactPage: {
             if(p.fields.empty()||p.fields[0]!=c.token){bad("invalid_session","invalid session");return;}
@@ -1545,6 +1603,9 @@ private:
                     if(old.phone_verified&&!old.phone.empty())by_phone_[old.phone]=old.id;
                     bad("storage_error","unable to persist account deletion");return;
                 }
+                std::erase_if(call_invites_,[&](const auto& item){
+                    return item.second.caller==user_id||item.second.callee==user_id;
+                });
 
                 {
                     std::lock_guard sl(session_mutex_);
@@ -2296,6 +2357,8 @@ private:
         case Type::PendingFriendRequests:
         case Type::FriendRequestDecided:
         case Type::Contacts:
+        case Type::CallContacts:
+        case Type::ContactCall:
         case Type::UpdateProfileOk:
         case Type::DeleteAccountOk:
         case Type::EmailVerificationIssued:
@@ -2340,6 +2403,8 @@ private:
     std::unordered_map<Socket,std::shared_ptr<ClientState>> clients_;
     std::unordered_map<std::string,SessionRecord> sessions_;
     std::unordered_map<std::string,UserRecord> users_;
+    std::unordered_map<std::int64_t,ContactCallInvite> call_invites_;
+    std::int64_t last_call_sweep_{};
     std::unordered_map<std::string,std::string> by_username_,by_email_,by_phone_;
     std::unordered_map<std::string,FailureState> failures_;
     std::unordered_map<std::string,PhoneChallenge> phone_challenges_;

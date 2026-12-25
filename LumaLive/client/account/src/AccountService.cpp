@@ -402,14 +402,41 @@ public:
         return page;
     }
 
+    ContactsResult ListCallContacts(std::string_view after)override{
+        std::lock_guard lock(mutex_);
+        auto page=ReadContactsLocked(after,true,true);
+        if(!page.result.success&&page.result.code=="unsupported")page=ReadContactsLocked(after,true);
+        if(!page.result.success&&page.result.code=="unsupported")page=ReadContactsLocked(after,false);
+        return page;
+    }
+
+    ContactCallResult OpenContactCall(std::string peer_id,std::int64_t relationship_id)override{
+        std::lock_guard lock(mutex_);
+        if(!AuthenticatedLocked())return{{false,"not authenticated","invalid_session"}};
+        if(!contracts::auth::wire::valid_lookup_user_id(peer_id)||peer_id==session_.user.user_id||relationship_id<=0)
+            return{{false,"invalid contact","invalid_request"}};
+        const auto key=std::to_string(relationship_id);
+        if(!Send({Type::OpenContactCall,{session_.token,peer_id,key}}))return{{false,"send failed"}};
+        Packet reply;
+        auto result=ReceiveFriendReplyLocked(reply,Type::ContactCall);
+        if(!result.success)return{std::move(result)};
+        const auto& f=reply.fields;
+        auto valid=[](std::string_view id){
+            return id.size()==32&&id.find_first_not_of("0123456789abcdef")==std::string_view::npos;
+        };
+        if(f.size()!=5||f[0]!=peer_id||f[1]!=key||!valid(f[2])||!valid(f[3])||!valid(f[4])||
+           f[2]==f[3]||f[2]==f[4]||f[3]==f[4])return{InvalidFriendResponseLocked()};
+        return{{true,"contact room ready"},f[2],f[3],f[4]};
+    }
+
 private:
-    ContactsResult ReadContactsLocked(std::string_view after,bool managed){
+    ContactsResult ReadContactsLocked(std::string_view after,bool managed,bool with_calls=false){
         if(!AuthenticatedLocked())return{{false,"not authenticated","invalid_session"},{}};
         if(!after.empty()&&!contracts::auth::wire::valid_lookup_user_id(after))
             return{{false,"invalid contact cursor","invalid_request"},{}};
-        if(!Send({managed?Type::ListManagedContacts:Type::ListContactPage,{session_.token,std::string(after)}}))return{{false,"send failed"},{}};
+        if(!Send({with_calls?Type::ListCallContacts:managed?Type::ListManagedContacts:Type::ListContactPage,{session_.token,std::string(after)}}))return{{false,"send failed"},{}};
         Packet reply;
-        auto result=ReceiveFriendReplyLocked(reply,managed?Type::ManagedContacts:Type::ContactPage);
+        auto result=ReceiveFriendReplyLocked(reply,with_calls?Type::CallContacts:managed?Type::ManagedContacts:Type::ContactPage);
         // A legacy list is only meaningful on the first page. Never silently restart a continuation.
         const bool legacy=!managed&&after.empty()&&!result.success&&result.code=="unsupported";
         if(legacy){
@@ -418,7 +445,7 @@ private:
         }
         if(!result.success)return{std::move(result),{}};
         const auto& fields=reply.fields;
-        const std::size_t header=legacy?1:2, width=managed?3:2;
+        const std::size_t header=legacy?1:2, width=with_calls?4:managed?3:2;
         std::size_t count{};
         if(fields.size()<header||!ParseFriendNumber(fields[0],count)||count>100||fields.size()!=header+width*count)
             return{InvalidFriendResponseLocked(),{}};
@@ -426,6 +453,7 @@ private:
             return{InvalidFriendResponseLocked(),{}};
         std::vector<contracts::auth::PublicUserProfile> contacts;
         contacts.reserve(count);
+        std::vector<std::string> directions;
         std::vector<std::int64_t> keys;
         std::unordered_set<std::int64_t> seen;
         for(std::size_t i=0;i<count;++i){
@@ -438,13 +466,19 @@ private:
                     return{InvalidFriendResponseLocked(),{}};
                 keys.push_back(key);
             }
+            if(with_calls){
+                const auto& direction=fields[base+3];
+                if(direction!="none"&&direction!="incoming"&&direction!="outgoing")
+                    return{InvalidFriendResponseLocked(),{}};
+                directions.push_back(direction);
+            }
             if(!contracts::auth::wire::valid_lookup_user_id(id)||id==session_.user.user_id||id<=after||
                !contracts::auth::wire::valid_lookup_display_name(name)||
                (!contacts.empty()&&contacts.back().user_id>=id))
                 return{InvalidFriendResponseLocked(),{}};
             contacts.push_back({id,name});
         }
-        return{{true,"contacts loaded"},std::move(contacts),!legacy&&fields[1]=="1",legacy&&count==100,std::move(keys)};
+        return{{true,"contacts loaded"},std::move(contacts),!legacy&&fields[1]=="1",legacy&&count==100,std::move(keys),std::move(directions)};
     }
 
     IncomingFriendRequestsResult ReadInboxLocked(bool with_request_ids){

@@ -165,6 +165,79 @@ void Error(Client& client,const std::string& id,const char* code){
     Require(!result.result.success&&result.result.code==code&&result.profile.user_id.empty()&&result.profile.display_name.empty(),
         "failed client lookup leaked stale public data or wrong code");
 }
+std::string ContactCalls(Client& a,Client& b,Client& c,RawClient& raw,
+                         std::int64_t current,std::int64_t stale,std::atomic<std::int64_t>& epoch){
+    const auto aid=a.Session().user.user_id,bid=b.Session().user.user_id,cid=c.Session().user.user_id;
+    const auto key=std::to_string(current);
+    const auto checkPage=[&](const char* direction){
+        const auto page=raw.Exchange({Type::ListCallContacts,{raw.token,""}});
+        Require(page.type==Type::CallContacts&&page.fields==std::vector<std::string>{
+            "1","0",bid,"Bob Renamed",key,direction},"call page leaked data or gave wrong direction");
+    };
+    epoch.fetch_add(60);
+    RawError(raw.Exchange({Type::OpenContactCall,{b.Session().token,aid,key}}),"invalid_session");
+    RawError(raw.Exchange({Type::ListCallContacts,{b.Session().token,""}}),"invalid_session");
+    RawError(raw.Exchange({Type::ListCallContacts,{raw.token}}),"invalid_request");
+    RawError(raw.Exchange({Type::ListCallContacts,{raw.token,"bad id"}}),"invalid_request");
+    RawError(raw.Exchange({Type::OpenContactCall,{raw.token,bid}}),"invalid_request");
+    RawError(raw.Exchange({Type::OpenContactCall,{raw.token,bid,key,aid}}),"invalid_request");
+    RawError(raw.Exchange({Type::OpenContactCall,{raw.token,aid,key}}),"invalid_request");
+    RawError(raw.Exchange({Type::OpenContactCall,{raw.token,"bad id",key}}),"invalid_request");
+    for(const auto& bad:std::vector<std::string>{"","0","-1","1x","9223372036854775808","0"+key})
+        RawError(raw.Exchange({Type::OpenContactCall,{raw.token,bid,bad}}),"invalid_request");
+    Require(a.OpenContactCall(bid,current).result.code=="rate_limited","call budget bypassed on second connection");
+    checkPage("none");
+    Pass("call_validates_actor_pair_key_and_separate_budget");
+
+    epoch.fetch_add(60);
+    RawError(raw.Exchange({Type::OpenContactCall,{raw.token,cid,key}}),"contact_not_found");
+    Require(a.OpenContactCall(bid,stale).result.code=="contact_not_found","stale call key accepted");
+    const auto third=c.OpenContactCall(bid,current);
+    Require(third.result.code=="contact_not_found"&&third.room.empty()&&third.own_alias.empty()&&third.other_alias.empty(),
+            "unrelated user got call credentials");
+    checkPage("none");
+    Pass("call_rejects_stale_key_and_non_contacts");
+
+    const auto first=raw.Exchange({Type::OpenContactCall,{raw.token,bid,key}});
+    const auto valid=[](const std::string& value){
+        return value.size()==32&&value.find_first_not_of("0123456789abcdef")==std::string::npos;
+    };
+    const auto& f=first.fields;
+    Require(first.type==Type::ContactCall&&f.size()==5&&f[0]==bid&&f[1]==key&&valid(f[2])&&valid(f[3])&&valid(f[4])&&
+            f[2]!=f[3]&&f[3]!=f[4]&&f[2]!=f[4],"wrong room or alias fields");
+    checkPage("outgoing");
+    const auto incoming=b.ListCallContacts(),outside=c.ListCallContacts(),end=a.ListCallContacts(bid);
+    Require(incoming.result.success&&incoming.relationship_ids==std::vector<std::int64_t>{current}&&
+            incoming.call_directions==std::vector<std::string>{"incoming"}&&outside.result.success&&
+            outside.contacts.empty()&&outside.call_directions.empty()&&end.result.success&&
+            end.contacts.empty()&&end.call_directions.empty()&&!end.has_more,"incorrect call page scope or cursor");
+    const auto legacy=raw.Exchange({Type::ListManagedContacts,{raw.token,""}});
+    Require(legacy.type==Type::ManagedContacts&&legacy.fields==std::vector<std::string>{"1","0",bid,"Bob Renamed",key},
+            "legacy managed page changed during call");
+    Pass("call_directions_private_and_legacy_unchanged");
+
+    epoch.fetch_add(599);
+    for(int i=0;i<29;++i)Require(a.ListManagedContacts().result.success,"read budget exhausted early");
+    checkPage("outgoing");
+    Require(a.ListCallContacts().result.code=="rate_limited","call page bypassed contacts limit");
+    const auto retry=a.OpenContactCall(bid,current),answer=b.OpenContactCall(aid,current);
+    Require(retry.result.success&&retry.room==f[2]&&retry.own_alias==f[3]&&retry.other_alias==f[4]&&
+            answer.result.success&&answer.room==f[2]&&answer.own_alias==f[4]&&answer.other_alias==f[3],
+            "repeat or reverse call did not converge");
+    Require(b.ListCallContacts().call_directions==std::vector<std::string>{"incoming"},"answer changed direction");
+    Pass("call_shared_read_budget_and_reciprocal_aliases");
+
+    epoch.fetch_add(1);
+    Require(b.ListCallContacts().call_directions==std::vector<std::string>{"none"},"retry extended invitation");
+    const auto fresh=b.OpenContactCall(aid,current);
+    Require(fresh.result.success&&fresh.room!=answer.room&&fresh.own_alias!=answer.own_alias&&
+            fresh.other_alias!=answer.other_alias,"expired credentials reused");
+    epoch.fetch_add(60);
+    checkPage("incoming");
+    Pass("call_expires_exactly_at_ten_minutes_and_rotates");
+    return fresh.room;
+}
+
 // Reuse the three authenticated users, second connection and injected clock.
 // No external account, clock changes on the host, or extra service processes.
 void FriendRequests(Client& a,Client& b,Client& c,RawClient& raw,std::atomic<std::int64_t>& epoch){
@@ -297,6 +370,8 @@ void FriendRequests(Client& a,Client& b,Client& c,RawClient& raw,std::atomic<std
         findA()==current,"stale same-second action accepted");
     Pass("decision_reject_and_same_second_retry");
 
+    Require(a.OpenContactCall(bid,current).result.code=="contact_not_found","pending call allowed");
+    Pass("call_pending_rejected");
     Require(b.DecideFriendRequest(aid,current,true).success,"accept failed");
     Require(b.DecideFriendRequest(aid,current,false).code=="request_not_found","accepted twice");
     const auto left=contacts(a),right=contacts(b);
@@ -338,6 +413,7 @@ void FriendRequests(Client& a,Client& b,Client& c,RawClient& raw,std::atomic<std
         reverse.relationship_ids==managed.relationship_ids&&a.ListContacts().relationship_ids.empty(),
         "managed and read-only contacts diverged");
     Pass("managed_contact_mutual_keys");
+    const auto room=ContactCalls(a,b,c,raw,current,old,epoch);
     const auto activeKey=std::to_string(current);
     RawError(raw.Exchange({Type::RemoveContact,{b.Session().token,aid,activeKey}}),"invalid_session");
     RawError(raw.Exchange({Type::RemoveContact,{raw.token,bid,"0"+activeKey}}),"invalid_request");
@@ -350,6 +426,8 @@ void FriendRequests(Client& a,Client& b,Client& c,RawClient& raw,std::atomic<std
     Require(b.RemoveContact(aid,current).success&&contacts(a).empty()&&contacts(b).empty()&&
         a.RemoveContact(bid,current).code=="contact_not_found","removal not symmetric or replayed");
     Pass("contact_removed_and_repeat_rejected");
+    Require(a.OpenContactCall(bid,current).result.code=="contact_not_found"&&
+            b.OpenContactCall(aid,current).result.code=="contact_not_found","removed peers reopened call");
     sent(a,bid,"created");
     const auto rebuilt=findA();
     Require(rebuilt!=current&&a.RemoveContact(bid,rebuilt).code=="contact_not_found"&&findA()==rebuilt,
@@ -359,6 +437,11 @@ void FriendRequests(Client& a,Client& b,Client& c,RawClient& raw,std::atomic<std
         b.ListManagedContacts().relationship_ids==std::vector<std::int64_t>{rebuilt},
         "stale removal affected new friendship");
     Pass("contact_removal_protects_pending_and_readded");
+    Require(a.OpenContactCall(bid,current).result.code=="contact_not_found"&&
+            a.ListCallContacts().call_directions==std::vector<std::string>{"none"},"readded peer inherited call");
+    const auto newCall=a.OpenContactCall(bid,rebuilt);
+    Require(newCall.result.success&&newCall.room!=room,"readded peer reused room");
+    Pass("call_revoked_on_removal_and_readdition");
 }
 std::unique_ptr<Client> Account(std::uint16_t port,const std::string& name,const std::string& display){
     auto client=luma::client::account::CreateAccountService();
@@ -456,7 +539,12 @@ int main(){
         Found(*c,bid,"Bob Renamed");Pass("actor_rate_isolation");
         epoch.fetch_add(59);RawError(raw.Lookup(bid),"rate_limited");Pass("window_59_seconds");
         epoch.fetch_add(1);RawFound(raw.Lookup(bid),bid,"Bob Renamed");Pass("window_60_seconds_resets");
+        const auto active=a->ListCallContacts();
+        Require(active.result.success&&active.relationship_ids.size()==1,"missing relationship before deletion");
         Require(b->DeleteAccount().success,"target deletion failed");
+        Require(a->OpenContactCall(bid,active.relationship_ids.front()).result.code=="contact_not_found",
+                "deleted account still callable");
+        Pass("call_deleted_peer_rejected");
         const auto afterDelete=a->ListContacts();
         Require(afterDelete.result.success&&afterDelete.contacts.empty(),"deleted contact remained");
         Pass("contacts_deleted_peer_cleared");
@@ -472,6 +560,9 @@ int main(){
         RawError(raw.Exchange({Type::ListContacts,{raw.token}}),"invalid_session");
         RawError(raw.Exchange({Type::DecideFriendRequest,{raw.token,cid,"1","accept"}}),"invalid_session");
         Pass("decision_revoked_session");
+        RawError(raw.Exchange({Type::OpenContactCall,{raw.token,cid,"1"}}),"invalid_session");
+        RawError(raw.Exchange({Type::ListCallContacts,{raw.token,""}}),"invalid_session");
+        Pass("call_revoked_session");
         Found(*a,cid,"Carol Lookup");Pass("revoking_connection_stays_valid");
         Require(a->Logout().success,"actor logout failed");
         const auto signed_out=a->FindUserById(cid);
