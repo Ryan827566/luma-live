@@ -53,6 +53,13 @@ target_link_libraries(luma_preview_call_tests PRIVATE luma_client_webrtc luma_cl
 add_test(NAME luma_preview_call_tests COMMAND luma_preview_call_tests)
 set_tests_properties(luma_preview_call_tests PROPERTIES TIMEOUT 60)
 
+# Manual local trial and two-process UI verification only. Never shipped in the client.
+if(LUMA_PREVIEW_STANDALONE)
+  add_executable(luma_contact_pair_fixture EXCLUDE_FROM_ALL tests/ContactPairFixture.cpp)
+  target_compile_options(luma_contact_pair_fixture PRIVATE /utf-8)
+  target_link_libraries(luma_contact_pair_fixture PRIVATE luma_client_account luma_auth luma_signaling ws2_32)
+endif()
+
 add_executable(luma_contact_call_tests tests/ContactCallTests.cpp)
 target_include_directories(luma_contact_call_tests PRIVATE include)
 target_compile_options(luma_contact_call_tests PRIVATE /utf-8)
