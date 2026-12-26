@@ -57,7 +57,7 @@ add_executable(luma_contact_call_tests tests/ContactCallTests.cpp)
 target_include_directories(luma_contact_call_tests PRIVATE include)
 target_compile_options(luma_contact_call_tests PRIVATE /utf-8)
 target_link_libraries(luma_contact_call_tests PRIVATE luma_client_account luma_auth
-    luma_client_webrtc luma_client_signaling luma_signaling ole32 crypt32 ws2_32)
+    luma_client_webrtc luma_client_signaling luma_client_media_pipeline luma_signaling ole32 crypt32 ws2_32)
 add_test(NAME luma_contact_call_tests COMMAND luma_contact_call_tests)
 set_tests_properties(luma_contact_call_tests PROPERTIES TIMEOUT 45)
 

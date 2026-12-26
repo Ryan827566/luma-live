@@ -55,6 +55,15 @@ class ReportTests(unittest.TestCase):
             code = verifier.main([])
         return code, child, stderr.getvalue()
 
+    def assert_completed_checks(self, child, current):
+        checks = current["checks"]
+        self.assertEqual(len(checks), 29)
+        self.assertEqual(child.call_count, len(checks))
+        names = [check["name"] for check in checks]
+        for name in ("auth-contact-call", "native-ai-response-boundaries"):
+            self.assertEqual(names.count(name), 1, name)
+        self.assertTrue(all(c["status"] == "passed" and c["exit_code"] == 0 for c in checks))
+
     def test_new_run_archives_previous_success_and_clears_passed(self):
         previous = self.previous_success()
         self.report.start()
@@ -199,6 +208,44 @@ class ReportTests(unittest.TestCase):
         self.assertIn("account-connection-settings failed", current["error"])
 
     @unittest.skipUnless(os.name == "nt", "Windows verifier preflight")
+    def test_contact_call_failure_stops_verification_and_publishes_evidence(self):
+        self.configured_build()
+        previous = self.previous_success()
+        contact_command = [str(self.binary / "luma_contact_call_tests.exe")]
+
+        def fake_child(command, **kwargs):
+            if command != contact_command:
+                return subprocess.CompletedProcess(command, 0)
+            kwargs["stdout"].write("fixture contact media failure")
+            return subprocess.CompletedProcess(command, 17)
+
+        with patch.dict(os.environ, {"LUMALIVE_AUTH_DATABASE_URL": "fixture.invalid"}):
+            code, child, error = self.invoke_main(fake_child)
+        self.assertEqual(code, 1)
+        self.assertEqual(child.call_args.args[0], contact_command)
+        self.assertEqual(child.call_args.kwargs["timeout"], 45)
+        self.assertNotIn("LUMALIVE_AUTH_DATABASE_URL", child.call_args.kwargs["env"])
+        current = self.read()
+        self.assertEqual(current["status"], "failed")
+        self.assertIn("finished_utc", current)
+        self.assertEqual(Path(current["previous_report"]).read_bytes(), previous)
+        checks = current["checks"]
+        self.assertEqual(child.call_count, len(checks))
+        self.assertEqual([c["name"] for c in checks], [
+            "build", "account-connection-settings", "account-entrance-layout",
+            "auth-integration", "auth-client", "auth-contact-call",
+        ])
+        self.assertTrue(all(c["status"] == "passed" for c in checks[:-1]))
+        failed = checks[-1]
+        self.assertEqual(failed["status"], "failed")
+        self.assertEqual(failed["exit_code"], 17)
+        self.assertIn("finished_utc", failed)
+        self.assertIn("auth-contact-call failed (17)", current["error"])
+        self.assertEqual(failed["error"], current["error"])
+        self.assertIn(current["error"], error)
+        self.assertEqual(Path(failed["log"]).read_text(encoding="utf-8"), "fixture contact media failure")
+
+    @unittest.skipUnless(os.name == "nt", "Windows verifier preflight")
     def test_timeout_launch_failure_and_interrupt_record_active_check(self):
         self.configured_build()
         cases = [(subprocess.TimeoutExpired(["fake"], 1), "failed", 1),
@@ -221,7 +268,7 @@ class ReportTests(unittest.TestCase):
                 self.assertTrue(Path(check["log"]).is_file())
 
     @unittest.skipUnless(os.name == "nt", "Windows verifier preflight")
-    def test_all_27_checks_finish_passed_only_after_successful_completion(self):
+    def test_all_checks_finish_passed_only_after_successful_completion(self):
         self.configured_build()
 
         def fake_child(command, **kwargs):
@@ -230,11 +277,9 @@ class ReportTests(unittest.TestCase):
 
         code, child, error = self.invoke_main(fake_child)
         self.assertEqual(code, 0, error)
-        self.assertEqual(child.call_count, 27)
         current = self.read()
         self.assertEqual(current["status"], "passed")
-        self.assertEqual(len(current["checks"]), 27)
-        self.assertTrue(all(c["status"] == "passed" for c in current["checks"]))
+        self.assert_completed_checks(child, current)
         self.assertIn("sha256", current["client"])
         self.assertEqual(current["build_dir"], str(self.build))
         self.assertEqual(current["binary_dir"], str(self.binary))
@@ -253,11 +298,11 @@ class ReportTests(unittest.TestCase):
         with patch.object(verifier.os, "replace", side_effect=fail_final_replace):
             code, child, error = self.invoke_main()
         self.assertEqual(code, 1)
-        self.assertEqual(child.call_count, 27)
         self.assertIn("Cannot finalize", error)
-        self.assertEqual(self.read()["status"], "running")
-        self.assertEqual(len(self.read()["checks"]), 27)
-        self.assertNotIn("finished_utc", self.read())
+        current = self.read()
+        self.assertEqual(current["status"], "running")
+        self.assert_completed_checks(child, current)
+        self.assertNotIn("finished_utc", current)
 
     @unittest.skipUnless(os.name == "nt", "Windows verifier preflight")
     def test_cache_mismatch_is_a_current_failure_without_launching_checks(self):

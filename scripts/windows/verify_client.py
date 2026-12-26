@@ -157,6 +157,7 @@ def main(argv=None):
         run("account-entrance-layout", [str(binary / "luma_account_entrance_layout_tests.exe")], 40)
         run("auth-integration", [str(binary / "luma_auth_integration_tests.exe")], 120)
         run("auth-client", [str(binary / "luma_client_account_tests.exe")], 30)
+        run("auth-contact-call", [str(binary / "luma_contact_call_tests.exe")], 45)
         run("email-provider", [str(binary / "luma_email_provider_tests.exe")], 20)
         run("sms-provider", [str(binary / "luma_sms_provider_tests.exe")], 20)
         run("auth-ui", [sys.executable, "scripts/windows/test_account_ui.py", str(executable)], 90)

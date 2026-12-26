@@ -134,15 +134,32 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(env['LUMALIVE_AUTH_ENV'], 'test')
         self.assertEqual(env['LUMALIVE_AUTH_TLS_CA_FILE'], '')
 
-    def test_27_check_commands_and_timeouts_unchanged(self):
+    def test_original_commands_and_approved_additions(self):
         def calls(path):
             tree = ast.parse(path.read_text(encoding='utf-8-sig'))
-            return [ast.dump(n, include_attributes=False) for n in ast.walk(tree)
-                    if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == 'run'
+            return [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+                    and isinstance(n.func, ast.Name) and n.func.id == 'run'
                     and n.args and isinstance(n.args[0], ast.Constant)]
-        old, new = calls(ARGS.original), calls(ARGS.verify)
+
+        # Keep the full original contract. Insert only the reviewed extra calls,
+        # including arguments, ordering, report destinations and hard timeouts.
+        additions = {
+            'auth-client': '''run("auth-contact-call", [str(binary / "luma_contact_call_tests.exe")], 45)''',
+            'native-ai': '''run("native-ai-response-boundaries",
+                [sys.executable, "-B", "LumaLive/server/ai-gateway/python/test_native_response_boundaries.py",
+                 str(binary / "luma_session_ai_gateway_tests.exe"), "--report",
+                 str(root / "output" / ("native-ai-response-boundaries-" + record["run_id"] + ".json"))], 360)''',
+        }
+        old = calls(ARGS.original)
         self.assertEqual(len(old), 27)
-        self.assertEqual(old, new)
+        expected = []
+        for call in old:
+            expected.append(ast.dump(call, include_attributes=False))
+            extra = additions.get(call.args[0].value)
+            if extra:
+                expected.append(ast.dump(ast.parse(extra, mode='eval').body, include_attributes=False))
+        self.assertEqual(len(expected), 29)
+        self.assertEqual(expected, [ast.dump(c, include_attributes=False) for c in calls(ARGS.verify)])
 
 class DiagnosticTests(unittest.TestCase):
     def test_module_mapping_does_not_expose_paths_or_absolute_address(self):
