@@ -489,7 +489,7 @@ class StudioWindow {
                 EnableWindow(Control(Monitor),FALSE);EnableWindow(Control(CameraList),!cameras_.devices.empty());EnableWindow(Control(MicList),!microphones_.devices.empty());
                 for(int id:{Host,Room,Identity})EnableWindow(Control(id),TRUE);
                 SetWindowTextW(Control(Join),UiLabel(L"加入房间",L"Join room"));
-                if(!contactPeer_.empty())status_.clear();
+                status_.clear(); // Never show the previous session status after a new login.
                 ResetContactRoom();
                 SyncEndButton();
                 // Do not carry an edited participant ID into the next account.
