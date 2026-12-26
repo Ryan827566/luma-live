@@ -28,6 +28,8 @@ public:
     TcpSignalingServer();
     ~TcpSignalingServer();
     bool Start(std::uint16_t port);
+    // Bind only to 127.0.0.1 on an OS-assigned port. Zero means startup failed.
+    std::uint16_t StartLoopback();
     void Stop();
     bool IsRunning() const noexcept { return running_.load(); }
     std::size_t RoomCount() const;
@@ -35,6 +37,7 @@ public:
 private:
     struct SendState { std::mutex mutex; bool open{true}; };
     struct Client { luma_socket_t socket{kLumaInvalidSocket}; std::string room; std::string peer; std::shared_ptr<SendState> send{std::make_shared<SendState>()}; MeetingService::Connection connection_id{0}; };
+    std::uint16_t StartListener(std::uint16_t port, bool loopback);
     void AcceptLoop();
     void ClientLoop(luma_socket_t socket);
     void HandleMessage(Client& client, const luma::contracts::SignalingMessage& message);

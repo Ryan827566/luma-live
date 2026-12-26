@@ -62,7 +62,49 @@ bool recv_all(luma_socket_t s,std::uint8_t* p,std::size_t n,const std::atomic<bo
 namespace luma::server::signaling {
 TcpSignalingServer::TcpSignalingServer(){sockets();}
 TcpSignalingServer::~TcpSignalingServer(){Stop();}
-bool TcpSignalingServer::Start(std::uint16_t port){std::lock_guard lifecycle_lock(lifecycle_mutex_);if(running_||!sockets())return false;luma_socket_t s=::socket(AF_INET,SOCK_STREAM,0);if(!valid_socket(s))return false;int yes=1;setsockopt(s,SOL_SOCKET,SO_REUSEADDR,reinterpret_cast<const char*>(&yes),sizeof(yes));sockaddr_in a{};a.sin_family=AF_INET;a.sin_addr.s_addr=htonl(INADDR_ANY);a.sin_port=htons(port);if(bind(s,reinterpret_cast<sockaddr*>(&a),sizeof(a))!=0||listen(s,32)!=0||!set_blocking(s,false)){close_socket(s);return false;}{std::lock_guard lock(listen_mutex_);listen_socket_=s;}running_=true;accept_thread_=std::thread(&TcpSignalingServer::AcceptLoop,this);return true;}
+bool TcpSignalingServer::Start(std::uint16_t port) {
+    return StartListener(port, false) != 0;
+}
+std::uint16_t TcpSignalingServer::StartLoopback() {
+    return StartListener(0, true);
+}
+std::uint16_t TcpSignalingServer::StartListener(std::uint16_t port, bool loopback) {
+    std::lock_guard lifecycle_lock(lifecycle_mutex_);
+    if (running_ || !sockets()) return 0;
+    const auto s = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (!valid_socket(s)) return 0;
+    const int yes = 1;
+    if (!loopback) {
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes));
+    }
+#ifdef _WIN32
+    else if (setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                        reinterpret_cast<const char*>(&yes), sizeof(yes)) != 0) {
+        close_socket(s);
+        return 0;
+    }
+    int length = sizeof(sockaddr_in);
+#else
+    socklen_t length = sizeof(sockaddr_in);
+#endif
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(loopback ? INADDR_LOOPBACK : INADDR_ANY);
+    address.sin_port = htons(port);
+    if (bind(s, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 ||
+        getsockname(s, reinterpret_cast<sockaddr*>(&address), &length) != 0 ||
+        !address.sin_port || listen(s, 32) != 0 || !set_blocking(s, false)) {
+        close_socket(s);
+        return 0;
+    }
+    {
+        std::lock_guard lock(listen_mutex_);
+        listen_socket_ = s;
+    }
+    running_ = true;
+    accept_thread_ = std::thread(&TcpSignalingServer::AcceptLoop, this);
+    return ntohs(address.sin_port);
+}
 void TcpSignalingServer::Stop() {
     std::lock_guard lifecycle_lock(lifecycle_mutex_);
     if(!running_.load()&&!accept_thread_.joinable())return;

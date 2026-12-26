@@ -36,9 +36,9 @@ int main() {
     int result = 0;
     try {
         luma::server::signaling::TcpSignalingServer server;
-        uint16_t port = 19000;
-        while (port < 19100 && !server.Start(port)) ++port;
-        Require(port < 19100, "No test signaling port");
+        const auto port = server.StartLoopback();
+        Require(port != 0, "No loopback signaling port");
+        Require(server.StartLoopback() == 0, "An active listener was replaced");
         PreviewCall a, b, observer;
         std::atomic<int> av{0}, bv{0}, aa{0}, ba{0}, loudA{0}, loudB{0}, leaked{0};
         luma::client::webrtc::WebRtcCallbacks ca, cb, co;
