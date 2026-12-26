@@ -47,6 +47,7 @@ EXPECTED = (
     'sender_refresh_keeps_all_other_contacts', 'reapply_after_removal', 'new_request_pending_only',
     'call_pair_reaccepted', 'invite_requires_current_selection', 'removal_prompt_blocks_invite',
     'invite_storage_failure_stays_offline', 'sender_prepares_call', 'sender_reopens_same_invite',
+    'sender_clears_setup', 'sender_reopens_after_clear',
     'sender_logout_clears_call', 'recipient_refresh_shows_incoming_only',
     'recipient_opens_same_room_distinct_alias', 'recipient_logout_clears_call',
     'removed_contact_cannot_reopen', 'new_relationship_has_no_old_invite',
@@ -592,8 +593,9 @@ def exercise(process, server, sender, recipient, report, stage, passed):
         assert ui.owned(handle)
         return handle
 
-    join, host, room, identity = map(studio, (114, 115, 116, 118))
+    join, host, room, identity, end_call = map(studio, (114, 115, 116, 118, 123))
     original_room = 'fixture-manual-room'
+    manual_alias = 'manual-test-alias'
     default_alias = f'studio-{process.pid}'
     incoming, outgoing = '[Incoming call] ', '[Invite sent] '
     page, index = divmod(rows.index((recipient, RECIPIENT[2])), 100)
@@ -618,27 +620,36 @@ def exercise(process, server, sender, recipient, report, stage, passed):
         assert visible(2160) and enabled(2160) and read(2163) == notice
         assert ui.text(room) == original_room and ui.text(identity) == default_alias
 
-    def open_invite():
-        click(invite)
-        ui.wait(lambda: not ui.u.IsWindowVisible(panel) and ui.u.IsWindowVisible(join))
-        no_accounts()
+    def check_offline_call_view():
         assert not wait_sockets([probe], [], [], .3)[0], 'Unexpected signaling connection'
-        assert ui.u.IsWindowVisible(host) and ui.text(host) == endpoint
-        assert all(ui.u.IsWindowVisible(h) and ui.u.IsWindowEnabled(h) for h in (join, room, identity))
+        assert all(ui.u.IsWindowVisible(h) and ui.u.IsWindowEnabled(h) for h in (join, host, room, identity))
+        assert ui.text(host) == endpoint and ui.u.IsWindowVisible(end_call)
         assert ui.text(join) == 'Join room' and ui.message(studio(119), 0x146) == 0
-        assert all(not ui.u.IsWindowEnabled(studio(i)) for i in (120, 121, 122, 123, 125))
+        assert all(not ui.u.IsWindowEnabled(studio(i)) for i in (119, 120, 121, 122, 125))
         assert [ui.text(studio(i)) for i in (101, 102, 124)] == ['Start camera', 'Start microphone', 'Share screen']
-        values = ui.text(room), ui.text(identity)
-        assert all(re.fullmatch('[0-9a-f]{32}', value) for value in values)
-        assert len({sender, recipient, *values}) == 4
+
+    def return_to_contacts():
         ui.message(window, 0x111, 129)
         ui.wait(lambda: visible(2164))
         contacts_cleared()
+
+    def open_invite(*, stay_in_call_view=False):
+        click(invite)
+        ui.wait(lambda: not ui.u.IsWindowVisible(panel) and ui.u.IsWindowVisible(join))
+        no_accounts()
+        check_offline_call_view()
+        assert ui.u.IsWindowEnabled(end_call) and ui.text(end_call) == 'Clear setup'
+        values = ui.text(room), ui.text(identity)
+        assert all(re.fullmatch('[0-9a-f]{32}', value) for value in values)
+        assert len({sender, recipient, *values}) == 4
+        if not stay_in_call_view:
+            return_to_contacts()
         return values
 
-    def check_restored():
-        assert ui.text(room) == original_room and ui.text(identity) == default_alias
+    def check_restored(alias=default_alias):
+        assert ui.text(room) == original_room and ui.text(identity) == alias
         assert ui.text(host) == endpoint and ui.text(join) == 'Join room'
+        assert not ui.u.IsWindowEnabled(end_call) and ui.text(end_call) == 'End call'
 
     with socket.socket() as probe:
         probe.bind(('127.0.0.1', 0))
@@ -703,10 +714,20 @@ def exercise(process, server, sender, recipient, report, stage, passed):
         # reopening really restores both fields from the same invitation.
         ui.message(window, 0x111, 117)
         assert ui.u.IsWindowVisible(identity)
-        ui.put(identity, 'manual-test-alias')
-        assert ui.text(room) == original_room and ui.text(identity) == 'manual-test-alias'
-        ui.message(window, 0x111, 129)
-        contacts_cleared()
+        ui.put(identity, manual_alias)
+        check_restored(manual_alias)
+        return_to_contacts()
+        load_sender_page(outgoing)
+        choose_invitee(recipient, RECIPIENT[2], index, outgoing)
+        assert open_invite(stay_in_call_view=True) == (shared_room, sender_alias)
+        passed()
+        stage('sender_clears_setup')
+        ui.message(end_call, 0xF5)  # BM_CLICK on the visible, enabled Clear setup button
+        check_restored(manual_alias)
+        check_offline_call_view()
+        passed()
+        stage('sender_reopens_after_clear')
+        return_to_contacts()
         load_sender_page(outgoing)
         choose_invitee(recipient, RECIPIENT[2], index, outgoing)
         assert open_invite() == (shared_room, sender_alias)

@@ -70,6 +70,8 @@ class StudioWindow {
     std::wstring previousRoom_,previousIdentity_;
     ULONGLONG preparedTick_{};
     CallState shownCallState_{CallState::Offline};
+    enum class EndAction { Disabled, ClearSetup, CancelCall, Hangup };
+    EndAction shownEndAction_{EndAction::Disabled};
     std::string reportedScreenError_;
     bool expectCamera_{false},expectMicrophone_{false};
     std::atomic<uint64_t> remoteVideos_{0},remoteAudios_{0};
@@ -219,12 +221,44 @@ class StudioWindow {
         ShowWindow(Control(Pause),!cameraView_?SW_SHOW:SW_HIDE);ShowWindow(Control(Stop),!cameraView_?SW_SHOW:SW_HIDE);
         if(player_&&!cameraView_)player_->UpdateVideo();InvalidateRect(window_,nullptr,FALSE);
     }
+    const wchar_t* CallStateLabel()const{
+        switch(call_.State()){
+        case CallState::Joining:return UiLabel(L"正在加入",L"Joining room");
+        case CallState::Ready:
+            if(contactPeer_.empty())return UiLabel(L"就绪 · 请选择通话对象",L"Ready. Choose a participant.");
+            return call_.Participants().empty()?UiLabel(L"等待好友加入房间",L"Waiting for your contact"):
+                UiLabel(L"好友已加入，可以发起通话",L"Your contact has joined");
+        case CallState::Outgoing:return UiLabel(L"呼叫中 · 等待对方接听",L"Calling. Waiting for an answer.");
+        case CallState::Incoming:return UiLabel(L"收到来电 · 请接听或拒绝",L"Incoming call. Accept or decline.");
+        case CallState::Connecting:return UiLabel(L"正在连接音视频",L"Connecting audio and video");
+        case CallState::Connected:return UiLabel(L"通话已连接",L"Call connected");
+        default:return contactPeer_.empty()?UiLabel(L"未加入房间",L"Join a room to start"):
+            UiLabel(L"好友通话已准备，尚未加入",L"Join the room to call");
+        }
+    }
     void PaintSurface(HWND target,HDC dc){
         RECT r;GetClientRect(target,&r);Fill(dc,r,RGB(5,7,10));const bool remote=target==remoteSurface_;
         if(!remote&&!cameraView_&&player_&&playback_&&playback_->ready){player_->UpdateVideo();return;}
         auto frame=remote?remoteVideo_.Get():(cameraView_?video_.Get():nullptr);
         if(frame){double ratio=std::min(double(r.right)/frame->width,double(r.bottom)/frame->height);int w=int(frame->width*ratio),h=int(frame->height*ratio);BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);info.bmiHeader.biWidth=frame->width;info.bmiHeader.biHeight=-static_cast<LONG>(frame->height);info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;info.bmiHeader.biCompression=BI_RGB;SetStretchBltMode(dc,COLORONCOLOR);StretchDIBits(dc,(r.right-w)/2,(r.bottom-h)/2,w,h,0,0,frame->width,frame->height,frame->data.data(),&info,DIB_RGB_COLORS,SRCCOPY);}
-        else {RECT t{S(20),r.bottom/2-S(28),r.right-S(20),r.bottom/2};Text(dc,remote?(call_.State()==CallState::Connected&&call_.RemoteVideoSource()=="off"?UiLabel(L"对方已关闭视频",L"Remote camera is off"):UiLabel(L"等待远端画面",L"Waiting for the other participant")):(cameraView_?UiLabel(L"摄像头尚未开启",L"Your camera is off"):UiLabel(L"本地媒体预览",L"Local media preview")),t,body_,Ink,DT_CENTER|DT_VCENTER|DT_SINGLELINE);t.top+=S(34);t.bottom+=S(34);Text(dc,remote?UiLabel(L"选择房间内的对象，接听后开始通话",L"Choose someone in your room to call"):(cameraView_?UiLabel(L"选择下方设备，开启视频输入",L"Select a device below to start video"):UiLabel(L"打开视频或音频文件开始播放",L"Open a video or audio file to play")),t,small_,Muted,DT_CENTER|DT_VCENTER|DT_SINGLELINE);}
+        else {
+            const wchar_t *title,*hint;
+            if(!remote){
+                title=cameraView_?UiLabel(L"摄像头尚未开启",L"Your camera is off"):UiLabel(L"本地媒体预览",L"Local media preview");
+                hint=cameraView_?UiLabel(L"选择下方设备，开启视频输入",L"Select a device below to start video"):UiLabel(L"打开视频或音频文件开始播放",L"Open a video or audio file to play");
+            }else if(!contactPeer_.empty()&&(call_.State()==CallState::Offline||call_.State()==CallState::Ready)){
+                title=CallStateLabel();
+                hint=call_.Participants().empty()?UiLabel(L"请和好友使用同一信令服务器",L"Use the same signaling server."):
+                    UiLabel(L"点击“发起视频通话”或等待来电",L"Select Start call or wait for a call.");
+            }else{
+                title=call_.State()==CallState::Connected&&call_.RemoteVideoSource()=="off"?UiLabel(L"对方已关闭视频",L"Remote camera is off"):UiLabel(L"等待远端画面",L"Waiting for the other participant");
+                hint=contactPeer_.empty()?UiLabel(L"选择房间内的对象，接听后开始通话",L"Choose someone in your room to call"):CallStateLabel();
+            }
+            RECT t{S(20),r.bottom/2-S(28),r.right-S(20),r.bottom/2};
+            Text(dc,title,t,body_,Ink,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+            t.top+=S(34);t.bottom+=S(34);
+            Text(dc,hint,t,small_,Muted,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+        }
         if(call_.State()==CallState::Connected){auto caption=ai_.session.CaptionFor(remote?"remote":"local");DrawCaptionOverlay(dc,r,Wide(caption.original),Wide(caption.translated),body_);}
     }
     void Paint(HDC dc){
@@ -253,13 +287,14 @@ class StudioWindow {
         Label(dc,capture_&&capture_->IsMicrophoneCapturing()?UiLabel(L"正在采集",L"Capturing"):UiLabel(L"输入关闭",L"Input off"),mx+12,lower_+90,meterWidth,20,small_,Muted);Label(dc,remoteAudios_>0?UiLabel(L"已收到音频",L"Receiving audio"):UiLabel(L"等待音频",L"Waiting for audio"),mx+sourceWidth/2+6,lower_+90,meterWidth,20,small_,Muted);
         Label(dc,UiLabel(L"输出音量  ",L"Output volume  ")+std::to_wstring(volume_)+L"%",mx+12,lower_+172,sourceWidth-24,24,body_);
         Label(dc,UiLabel(L"通话连接",L"Call connection"),rx,54,right_-32,30,body_,Ink);
-        if(!CompactHeight())Label(dc,UiLabel(L"与房间内的成员发起一对一通话",L"Call someone in your room"),rx,104,right_-32,28,small_,Muted);
+        if(!CompactHeight())Label(dc,contactPeer_.empty()?UiLabel(L"与房间内的成员发起一对一通话",L"Call someone in your room"):
+            UiLabel(L"仅与邀请中的好友通话",L"Only this contact can be called"),rx,104,right_-32,28,small_,Muted);
         Label(dc,UiLabel(L"显示名称",L"Display name"),rx,CompactHeight()?92:146,right_-32,22,small_,Muted);
         Label(dc,UiLabel(L"房间号码",L"Room"),rx,CompactHeight()?160:222,right_-32,22,small_,Muted);
         if(connectionSettings_)Label(dc,UiLabel(L"服务器地址",L"Server address"),rx,CompactHeight()?262:330,right_-160,22,small_,Muted);
         const int connectY=ConnectY();
-        Label(dc,UiLabel(L"选择通话对象",L"Choose a participant"),rx,connectY+(CompactHeight()?46:54),right_-32,22,small_,Muted);
-        const wchar_t* state=UiLabel(L"未加入房间",L"Join a room to start");switch(call_.State()){case CallState::Joining:state=UiLabel(L"正在加入",L"Joining room");break;case CallState::Ready:state=UiLabel(L"就绪 · 请选择通话对象",L"Ready. Choose a participant.");break;case CallState::Outgoing:state=UiLabel(L"呼叫中 · 等待对方接听",L"Calling. Waiting for an answer.");break;case CallState::Incoming:state=UiLabel(L"收到来电 · 请接听或拒绝",L"Incoming call. Accept or decline.");break;case CallState::Connecting:state=UiLabel(L"正在连接音视频",L"Connecting audio and video");break;case CallState::Connected:state=UiLabel(L"通话已连接",L"Call connected");break;default:break;}
+        Label(dc,contactPeer_.empty()?UiLabel(L"选择通话对象",L"Choose a participant"):UiLabel(L"通话好友",L"Contact"),rx,connectY+(CompactHeight()?46:54),right_-32,22,small_,Muted);
+        const auto state=CallStateLabel();
         Label(dc,state,rx,CompactHeight()?connectY+244:(connectionSettings_?672:620),right_-32,CompactHeight()?20:26,body_,call_.State()==CallState::Incoming?RGB(255,187,80):(call_.State()==CallState::Offline||call_.State()==CallState::Ready?Muted:Mint));
         if(!call_.Remote().empty())Label(dc,Wide(call_.Remote())+L"   "+std::to_wstring(call_.DurationSeconds())+UiLabel(L" 秒",L" s"),rx,CompactHeight()?connectY+266:(connectionSettings_?704:650),right_-32,24,small_,Muted);
         Fill(dc,R(left_,height_-38,width_-left_,38),Bg);Fill(dc,R(left_,height_-39,width_-left_,1),Border);Label(dc,status_,x,height_-36,width_-x-16,32,small_,Muted);
@@ -290,7 +325,7 @@ class StudioWindow {
         if(d.CtlID==RemoteMode||d.CtlID==Meeting||d.CtlID==Ai||d.CtlID==Account){const auto icon=d.CtlID==RemoteMode?UiTheme::NavIcon::Call:d.CtlID==Meeting?UiTheme::NavIcon::Meeting:d.CtlID==Ai?UiTheme::NavIcon::Assistant:UiTheme::NavIcon::Account;UiTheme::DrawNavigation(d,body_,selected,icon);return;}
         if(d.CtlID==CameraMode||d.CtlID==FileMode){UiTheme::DrawTab(d,body_,selected);return;}
         const bool onCanvas=d.CtlID==Open||d.CtlID==Pause||d.CtlID==Stop||d.CtlID==FullScreen||d.CtlID==Camera||d.CtlID==Refresh||d.CtlID==Microphone||d.CtlID==ShareScreen||d.CtlID==Monitor||d.CtlID==TestSound;
-        UiTheme::DrawButton(d,body_,primary,selected,d.CtlID==EndCall||d.CtlID==RejectCall,onCanvas?Bg:Panel);
+        UiTheme::DrawButton(d,body_,primary,selected,(d.CtlID==EndCall&&shownEndAction_!=EndAction::ClearSetup)||d.CtlID==RejectCall,onCanvas?Bg:Panel);
     }
     void Fullscreen(){
         if(!workspaceReady_||!account_.IsAuthenticated())return;
@@ -306,16 +341,40 @@ class StudioWindow {
         value.resize(GetWindowTextW(Control(id),value.data(),static_cast<int>(value.size())));
         return value;
     }
+    EndAction CurrentEndAction()const{
+        if(!call_.Active())
+            return !contactPeer_.empty()&&call_.State()==CallState::Offline?EndAction::ClearSetup:EndAction::Disabled;
+        switch(call_.State()){
+        case CallState::Outgoing:return EndAction::CancelCall;
+        case CallState::Connecting:
+        case CallState::Connected:return EndAction::Hangup;
+        default:return EndAction::Disabled;
+        }
+    }
+    void SyncEndButton(){
+        const auto action=CurrentEndAction();
+        if(action==shownEndAction_)return;
+        shownEndAction_=action;
+        SetWindowTextW(Control(EndCall),action==EndAction::ClearSetup?UiLabel(L"取消准备",L"Clear setup"):
+            action==EndAction::CancelCall?UiLabel(L"取消呼叫",L"Cancel call"):UiLabel(L"结束通话",L"End call"));
+        EnableWindow(Control(EndCall),action!=EndAction::Disabled);
+    }
     void ResetContactRoom(int keepEdit=0){
         if(contactPeer_.empty())return;
         contactPeer_.clear();
         if(keepEdit!=Room)SetWindowTextW(Control(Room),previousRoom_.c_str());
         if(keepEdit!=Identity)SetWindowTextW(Control(Identity),previousIdentity_.c_str());
         previousRoom_.clear();previousIdentity_.clear();
+        SyncEndButton();
+        if(keepEdit)status_=UiLabel(L"已切换到手动设置，通话邀请仍可从联系人中打开。",L"Manual setup. You can reopen the invite from Contacts.");
+        InvalidateRect(window_,nullptr,FALSE);
     }
     bool PrepareContactRoom(const std::string& room,const std::string& own,const std::string& other){
         if(room.empty()){
-            if(!call_.Active())ResetContactRoom();
+            if(!call_.Active()&&!contactPeer_.empty()){
+                ResetContactRoom();
+                status_=UiLabel(L"联系人已变更，已取消通话准备。",L"Contacts changed. Call setup cleared.");
+            }
             return true;
         }
         if(!CanPrepareCall()||other.empty()||own.empty()||own==other)return false;
@@ -326,10 +385,11 @@ class StudioWindow {
         SetWindowTextW(Control(Identity),Wide(own).c_str());
         contactPeer_=other;
         preparedTick_=GetTickCount64();
+        SyncEndButton();
         connectionSettings_=true;
         Command(RemoteMode);
-        status_=UiLabel(L"\u901a\u8bdd\u623f\u95f4\u5df2\u51c6\u5907\u3002\u53cc\u65b9\u6838\u5bf9\u540c\u4e00\u4fe1\u4ee4\u670d\u52a1\u5668\u5e76\u52a0\u5165\u540e\uff0c\u518d\u70b9\u51fb\u547c\u53eb\u3002",
-                        L"Room ready. Both participants must join on the same signaling server before dialing.");
+        status_=UiLabel(L"与好友核对信令服务器后加入房间。取消准备只恢复本地设置，不会撤回邀请。",
+                        L"Check the signaling server with your contact, then join. Clear setup restores local settings and keeps the invite.");
         SetFocus(Control(Join));
         return true;
     }
@@ -366,18 +426,35 @@ class StudioWindow {
             const auto started=contactPeer_.empty()
                 ?call_.Start(endpoint,static_cast<uint16_t>(port),utf8(room),peer,std::move(cb))
                 :call_.StartForContact(endpoint,static_cast<uint16_t>(port),utf8(room),peer,contactPeer_,std::move(cb),LoadPreviewRtcConfig());
-            if(started){SetWindowTextW(Control(Join),UiLabel(L"离开房间",L"Leave room"));EnableWindow(Control(Host),FALSE);EnableWindow(Control(Room),FALSE);EnableWindow(Control(Identity),FALSE);status_=UiLabel(L"正在加入房间，成功后选择对象发起通话",L"Joining room. Choose a participant once connected.");}else status_=UiLabel(L"无法加入房间 · 请先启动信令服务器，并检查地址及端口",L"Unable to join. Check that the server is running and the address is correct.");
+            if(started){
+                SetWindowTextW(Control(Join),UiLabel(L"离开房间",L"Leave room"));
+                for(int field:{Host,Room,Identity})EnableWindow(Control(field),FALSE);
+                status_=contactPeer_.empty()?UiLabel(L"正在加入房间，成功后选择对象发起通话",L"Joining room. Choose a participant once connected."):
+                    UiLabel(L"正在加入好友通话房间。",L"Joining the room for your contact call.");
+            }else status_=UiLabel(L"无法加入房间 · 请先启动信令服务器，并检查地址及端口",L"Unable to join. Check that the server is running and the address is correct.");
             break;
         }
         case Reconnect:call_.Reconnect();status_=CallMessage(call_.LastStatus());break;
         case Dial:{auto index=SendMessageW(Control(Peers),CB_GETCURSEL,0,0);if(index>=0&&size_t(index)<shownPeers_.size())call_.Call(shownPeers_[index]);status_=CallMessage(call_.LastStatus());break;}
         case AcceptCall:call_.Accept();status_=CallMessage(call_.LastStatus());break;
         case RejectCall:call_.Reject();status_=CallMessage(call_.LastStatus());break;
-        case EndCall:call_.Hangup();status_=CallMessage(call_.LastStatus());break;
+        case EndCall:
+            // A stale click must never turn a local reset into a hangup or decline.
+            if(shownEndAction_!=CurrentEndAction())break;
+            if(shownEndAction_==EndAction::ClearSetup){
+                ResetContactRoom();
+                status_=UiLabel(L"已恢复原房间号和显示名称。邀请未撤回，可从联系人中重新打开。",
+                    L"Room and display name restored. You can reopen the invite from Contacts.");
+                SetFocus(Control(Room));
+            }else if(shownEndAction_==EndAction::CancelCall||shownEndAction_==EndAction::Hangup){
+                call_.Hangup();status_=CallMessage(call_.LastStatus());
+            }
+            break;
         case Pause:if(player_&&!cameraView_){MFP_MEDIAPLAYER_STATE s;player_->GetState(&s);auto hr=s==MFP_MEDIAPLAYER_STATE_PLAYING?player_->Pause():player_->Play();if(FAILED(hr))status_=UiLabel(L"播放控制失败：",L"Playback failed: ")+Hr(hr);paused_=s==MFP_MEDIAPLAYER_STATE_PLAYING;SetWindowTextW(Control(Pause),paused_?UiLabel(L"继续",L"Resume"):UiLabel(L"暂停",L"Pause"));}break;
         case Stop:CloseFile();fileName_=UiLabel(L"尚未打开媒体",L"No media selected");status_=UiLabel(L"媒体播放已停止",L"Playback stopped");break;
         case FullScreen:Fullscreen();break;
         }
+        SyncEndButton();
         InvalidateRect(window_,nullptr,FALSE);InvalidateRect(surface_,nullptr,FALSE);for(int i:{CameraMode,FileMode,RemoteMode})InvalidateRect(Control(i),nullptr,TRUE);
     }
     RECT WorkArea()const{MONITORINFO info{sizeof(info)};GetMonitorInfoW(MonitorFromWindow(window_,MONITOR_DEFAULTTONEAREST),&info);return info.rcWork;}
@@ -412,7 +489,9 @@ class StudioWindow {
                 EnableWindow(Control(Monitor),FALSE);EnableWindow(Control(CameraList),!cameras_.devices.empty());EnableWindow(Control(MicList),!microphones_.devices.empty());
                 for(int id:{Host,Room,Identity})EnableWindow(Control(id),TRUE);
                 SetWindowTextW(Control(Join),UiLabel(L"加入房间",L"Join room"));
+                if(!contactPeer_.empty())status_.clear();
                 ResetContactRoom();
+                SyncEndButton();
                 // Do not carry an edited participant ID into the next account.
                 const auto anonymousIdentity=L"studio-"+std::to_wstring(GetCurrentProcessId());
                 SetWindowTextW(Control(Identity),anonymousIdentity.c_str());
@@ -466,8 +545,13 @@ class StudioWindow {
             if(expectMicrophone_&&!capture_->IsMicrophoneCapturing()){expectMicrophone_=false;capture_->StopMicrophone();monitor_=false;audio_.Close();peak_=0;SetWindowTextW(Control(Microphone),UiLabel(L"开启麦克风",L"Start microphone"));SetWindowTextW(Control(Monitor),UiLabel(L"监听：关闭",L"Monitoring off"));EnableWindow(Control(Monitor),FALSE);EnableWindow(Control(MicList),!microphones_.devices.empty());status_=UiLabel(L"麦克风采集意外停止，请检查设备后重新开启",L"Microphone disconnected. Check the device and restart it.");}
             remotePeak_.store(remotePeak_.load()*0.9f);
             if(call_.Active()){
-                auto state=call_.Poll();
-                if(!state.empty())status_=CallMessage(state);
+                const auto before=call_.State();
+                const auto state=call_.Poll();
+                if(!contactPeer_.empty()&&call_.State()==CallState::Ready&&
+                    (before==CallState::Joining||(state.empty()&&shownPeers_!=call_.Participants())))
+                    status_=CallStateLabel();
+                else if(!state.empty())status_=CallMessage(state);
+                if(!contactPeer_.empty()&&shownPeers_!=call_.Participants())InvalidateRect(window_,nullptr,FALSE);
                 if(!call_.Active())ResetContactRoom();
             }else if(!contactPeer_.empty()&&GetTickCount64()-preparedTick_>=600000){
                 ResetContactRoom();
@@ -475,7 +559,11 @@ class StudioWindow {
             }
             if(shownPeers_!=call_.Participants()){std::wstring selected;wchar_t name[256]{};GetWindowTextW(Control(Peers),name,256);selected=name;shownPeers_=call_.Participants();SendMessageW(Control(Peers),CB_RESETCONTENT,0,0);int selectedIndex=0;for(size_t i=0;i<shownPeers_.size();++i){auto name=Wide(shownPeers_[i]);SendMessageW(Control(Peers),CB_ADDSTRING,0,reinterpret_cast<LPARAM>(name.c_str()));if(name==selected)selectedIndex=static_cast<int>(i);}SendMessageW(Control(Peers),CB_SETCURSEL,selectedIndex,0);}
             const auto cs=call_.State();aiCallActive_=cs==CallState::Connected;if(cs!=shownCallState_){if((cs==CallState::Outgoing||cs==CallState::Incoming))ai_.session.Reset();if(cs==CallState::Ready||cs==CallState::Offline)ai_.session.Enable(false);if(cs==CallState::Ready||cs==CallState::Offline){remoteVideo_.Clear();remoteAudio_.Close();remotePeak_=0;remoteVideos_=0;remoteAudios_=0;}shownCallState_=cs;SetWindowTextW(Control(RemoteMode),cs==CallState::Incoming?UiLabel(L"\u6765\u7535\u5f85\u63a5\u542c",L"Incoming call"):UiLabel(L"\u89c6\u9891\u901a\u8bdd",L"Video calls"));InvalidateRect(window_,nullptr,FALSE);}
-            EnableWindow(Control(Dial),cs==CallState::Ready&&!shownPeers_.empty());EnableWindow(Control(Peers),cs==CallState::Ready);EnableWindow(Control(AcceptCall),cs==CallState::Incoming);EnableWindow(Control(RejectCall),cs==CallState::Incoming);EnableWindow(Control(EndCall),cs==CallState::Outgoing||cs==CallState::Connecting||cs==CallState::Connected);SetWindowTextW(Control(EndCall),cs==CallState::Outgoing?UiLabel(L"取消呼叫",L"Cancel call"):UiLabel(L"结束通话",L"End call"));
+            EnableWindow(Control(Dial),cs==CallState::Ready&&!shownPeers_.empty());
+            EnableWindow(Control(Peers),cs==CallState::Ready&&contactPeer_.empty());
+            EnableWindow(Control(AcceptCall),cs==CallState::Incoming);
+            EnableWindow(Control(RejectCall),cs==CallState::Incoming);
+            SyncEndButton();
             EnableWindow(Control(Reconnect),cs==CallState::Connected||(cs==CallState::Connecting&&call_.DurationSeconds()>0));
             if(call_.RemoteVideoSource()=="off")remoteVideo_.Clear();
             const auto screenError=screen_.LastError();if(!screen_.IsCapturing()&&!screenError.empty()&&screenError!=reportedScreenError_){reportedScreenError_=screenError;call_.SetVideoSource("off");video_.Clear();SetWindowTextW(Control(ShareScreen),UiLabel(L"共享主屏幕",L"Share screen"));OutputDebugStringW((L"LumaLive screen capture: "+Wide(screenError)+L"\n").c_str());status_=UiLabel(L"屏幕共享已中断，请检查显示器连接后重新开启",L"Screen sharing stopped. Check the display connection and start sharing again.");}
