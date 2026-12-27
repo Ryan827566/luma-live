@@ -134,16 +134,19 @@ inline bool Load(const std::string& context, const std::string& id, std::string&
   return detail::Fail(error, L"\u5f52\u6863\u8bb0\u5f55\u4e0d\u662f\u6709\u6548\u7684 UTF-8 \u6587\u672c\u3002", L"Saved record could not be read as UTF-8 text.");
  text = std::move(loaded); return true;
 }
-inline bool Export(const std::string& context, const std::string& id, const std::filesystem::path& destinationRoot,
- std::filesystem::path& exportedPath, std::wstring& error, const std::filesystem::path& recordsRoot = {}) {
- error.clear(); exportedPath.clear();
- if (destinationRoot.empty() || !destinationRoot.is_absolute() || destinationRoot.native().find(L'\0') != std::wstring::npos)
-  return detail::Fail(error, L"\u8bf7\u9009\u62e9\u6709\u6548\u7684\u7edd\u5bf9\u5bfc\u51fa\u8def\u5f84\u3002", L"Choose a valid absolute export folder.");
- std::string text;
- if (!Load(context, id, text, error, recordsRoot)) return false;
+namespace detail {
+// Shared by saved Markdown records and the current session's WebVTT snapshot.
+// The caller creates a basename; never interpret an external path as a filename.
+inline bool PublishText(const std::string& context, const std::filesystem::path& destinationRoot,
+ const std::filesystem::path& filename, const std::string& text,
+ std::filesystem::path& exportedPath, std::wstring& error) {
+ if (!destinationRoot.is_absolute() || filename.empty() || filename.has_parent_path() ||
+     filename == L"." || filename == L".." || filename.native().find_first_of(L":/\\") != std::wstring::npos ||
+     filename.native().find(L'\0') != std::wstring::npos || !Utf8(text))
+  return Fail(error, L"\u5bfc\u51fa\u6587\u4ef6\u65e0\u6548\u3002", L"Invalid export file.");
  std::filesystem::path directory; std::vector<detail::Handle> locks;
  if (!detail::Directory(context, destinationRoot, true, directory, locks, error)) return false;
- const auto destination = directory / id;
+ const auto destination = directory / filename;
  auto exists = [&]() { return detail::Fail(error, L"\u5bfc\u51fa\u76ee\u6807\u5df2\u5b58\u5728\uff0c\u8bf7\u9009\u62e9\u5176\u4ed6\u6587\u4ef6\u5939\u3002", L"Export destination already exists. Choose another folder."); };
  if (GetFileAttributesW(destination.c_str()) != INVALID_FILE_ATTRIBUTES) return exists();
  GUID guid{}; wchar_t guidText[40]{};
@@ -169,9 +172,19 @@ inline bool Export(const std::string& context, const std::string& id, const std:
  if (!SetFileInformationByHandle(file.value, FileRenameInfo, rename, static_cast<DWORD>(buffer.size()))) {
   const DWORD code = GetLastError(); discard();
   if (code == ERROR_ALREADY_EXISTS || code == ERROR_FILE_EXISTS || GetFileAttributesW(destination.c_str()) != INVALID_FILE_ATTRIBUTES) return exists();
-  return detail::Fail(error, L"\u65e0\u6cd5\u5b8c\u6210\u5f52\u6863\u5bfc\u51fa\u3002", L"Could not complete archive export.");
+  return detail::Fail(error, L"\u65e0\u6cd5\u5b8c\u6210\u6587\u4ef6\u5bfc\u51fa\u3002", L"Could not complete file export.");
  }
  exportedPath = destination; return true;
+}
+} // namespace detail
+inline bool Export(const std::string& context, const std::string& id, const std::filesystem::path& destinationRoot,
+ std::filesystem::path& exportedPath, std::wstring& error, const std::filesystem::path& recordsRoot = {}) {
+ error.clear(); exportedPath.clear();
+ if (destinationRoot.empty() || !destinationRoot.is_absolute() || destinationRoot.native().find(L'\0') != std::wstring::npos)
+  return detail::Fail(error, L"\u8bf7\u9009\u62e9\u6709\u6548\u7684\u7edd\u5bf9\u5bfc\u51fa\u8def\u5f84\u3002", L"Choose a valid absolute export folder.");
+ std::string text;
+ if (!Load(context, id, text, error, recordsRoot)) return false;
+ return detail::PublishText(context, destinationRoot, id, text, exportedPath, error);
 }
 inline bool Remove(const std::string& context, const std::string& id, std::wstring& error, const std::filesystem::path& root = {}) {
  error.clear();

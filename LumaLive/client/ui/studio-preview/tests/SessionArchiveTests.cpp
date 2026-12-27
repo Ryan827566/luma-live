@@ -1,4 +1,5 @@
 #include "SessionArchive.hpp"
+#include "CaptionExport.hpp"
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -8,6 +9,43 @@ namespace Archive = luma::client::ui::preview::SessionArchive;
 using luma::client::ui::preview::UiUtf8;
 namespace fs = std::filesystem;
 static void Require(bool condition, const char* message) { if (!condition) throw std::runtime_error(message); }
+static void CheckCaptions(const fs::path& root) {
+ using namespace luma::client::ui::preview;
+ const fs::path folder = root / L"字幕 文件";
+ fs::path file;
+ std::wstring error;
+ const std::vector<SessionCue> cues{
+  {360000123, 360005123, "王", "明天见", "Tomorrow"},
+  {0, 5000, "A\r\nB", "One <b> & 2\r\n\r\n --> 3", "结果"},
+  {0, 5000, "C", "Hello", {}}
+ };
+ for (auto bad : std::vector<std::vector<SessionCue>>{
+     {}, {{0,0,"A","bad",{}}}, {{-1,50,"A","bad",{}}}, {{1,2,"A","\xff",{}}},
+     {{0,2,"A","  \r\n",{}}}, {{0,3,"A","ok",std::string(240000,'&')}}}) {
+  file = L"old";
+  Require(!ExportWebVtt("call",bad,folder,file,error) && !error.empty() && file.empty() &&
+          !fs::exists(folder), "bad captions must not create a destination");
+ }
+ Require(!ExportWebVtt("unknown",cues,folder,file,error) && !fs::exists(folder), "invalid VTT context");
+ Require(!ExportWebVtt("call",cues,L"relative",file,error) &&
+         !ExportWebVtt("call",cues,folder/L"..",file,error), "invalid VTT folder");
+ Require(ExportWebVtt("meeting",cues,folder,file,error) && error.empty() &&
+         file.parent_path()==folder/L"meeting" && file.extension()==L".vtt", "meeting VTT folder");
+ const auto first = file;
+ Require(ExportWebVtt("meeting",cues,folder,file,error) && file!=first, "unique VTT export");
+ const std::string expected = "WEBVTT\r\n\r\n"
+     "00:00:00.000 --> 00:00:05.000\r\n[A B] One &lt;b&gt; &amp; 2  --&gt; 3\r\n结果\r\n\r\n"
+     "00:00:00.000 --> 00:00:05.000\r\n[C] Hello\r\n\r\n"
+     "100:00:00.123 --> 100:00:05.123\r\n[王] 明天见\r\nTomorrow\r\n\r\n";
+ for(const auto& path : {first,file}) {
+  std::ifstream input(path,std::ios::binary);
+  std::string contents(std::istreambuf_iterator<char>{input}, {});
+  Require(contents==expected, "stable overlap, text escaping, Unicode and time format");
+ }
+ Require(!ExportWebVtt("call",cues,first,file,error) && !error.empty() && file.empty(), "file as folder");
+ Require(Archive::List("meeting",error,folder).empty(), "VTT not listed as a Markdown archive");
+ std::cout << "PASS: bilingual WebVTT, stable overlap, malformed inputs, unique names and folder checks\n";
+}
 int wmain(int argc, wchar_t** argv) {
  SetEnvironmentVariableW(L"LUMALIVE_UI_LANGUAGE", L"en-US");
  std::wstring error;
@@ -24,6 +62,7 @@ int wmain(int argc, wchar_t** argv) {
  if (!fs::create_directory(root)) return 1;
  struct Cleanup { fs::path path; ~Cleanup() { std::error_code ec; fs::remove_all(path, ec); } } cleanup{root};
  try {
+  CheckCaptions(root);
   const std::string dated = "20261010T203000123Z_00000000-0000-0000-0000-000000000000.md";
   TIME_ZONE_INFORMATION east{}; east.Bias = -480;
   Require(Archive::detail::Title(dated, &east) == L"2026-10-11 04:30:00.123 (local time)", "local timestamp crosses UTC midnight and retains milliseconds");
