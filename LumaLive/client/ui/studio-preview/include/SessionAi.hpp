@@ -1,6 +1,7 @@
 #pragma once
 #include "MediaTypes.hpp"
 #include "AiMessages.hpp"
+#include "CaptionFile.hpp"
 #include <windows.h>
 #include <winhttp.h>
 #include <condition_variable>
@@ -10,12 +11,18 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace luma::client::ui::preview {
 // Audio never leaves this process until the user explicitly enables transcription.
 class SessionAi {
+ using Clock=std::chrono::steady_clock;
+ using Samples=std::chrono::duration<std::int64_t,std::ratio<1,48000>>;
+ static constexpr std::int64_t ChunkSamples=48000*5;
+ static constexpr std::size_t ChunkBytes=ChunkSamples*2;
 public:
  struct Caption {std::string original,translated;};
  Caption CaptionFor(const std::string& speaker,std::chrono::steady_clock::time_point now=std::chrono::steady_clock::now()){
@@ -25,17 +32,48 @@ public:
  }
  struct Reply { bool ok; std::string text; };
  using Transport=std::function<Reply(const std::wstring&,const std::string&,const std::wstring&)>;
- explicit SessionAi(Transport transport=Http):transport_(std::move(transport)),worker_([this]{Run();}){}
+ explicit SessionAi(Transport transport=Http,std::function<Clock::time_point()> captureClock=Clock::now)
+  :transport_(std::move(transport)),captureClock_(std::move(captureClock)),worker_([this]{Run();}){}
  ~SessionAi(){{std::lock_guard lock(mutex_);quit_=true;enabled_=false;jobs_.clear();}wake_.notify_one();worker_.join();}
- void Enable(bool on){std::lock_guard lock(mutex_);enabled_=on;++generation_;if(!on){autoLanguage_.clear();++autoEpoch_;}buffers_.clear();jobs_.clear();speech_.clear();captions_.clear();summaryPending_=false;speechPending_=false;++speechEpoch_;error_.clear();status_=on?AiMessage::Enabled:AiMessage::Stopped;}
- void Reset(){Enable(false);std::lock_guard lock(mutex_);transcript_.clear();summary_.clear();translation_.clear();keywords_.clear();autoTranslation_.clear();}
+ void Enable(bool on){std::lock_guard lock(mutex_);SetEnabledLocked(on);}
+ void Reset(){
+  std::lock_guard lock(mutex_);SetEnabledLocked(false);
+  transcript_.clear();summary_.clear();translation_.clear();keywords_.clear();autoTranslation_.clear();
+  cues_.clear();cueTranslationBytes_=0;++sessionId_;
+  origin_.reset();originSamples_=latestSamples_=0;
+ }
+ std::uint64_t CaptionSessionId(){std::lock_guard lock(mutex_);return sessionId_;}
+ std::vector<SessionCue> CaptionCues(){
+  std::vector<SessionCue> copy;
+  {std::lock_guard lock(mutex_);copy=cues_;}
+  // Speakers can complete overlapping blocks in a different order from capture.
+  std::stable_sort(copy.begin(),copy.end(),[](const auto& a,const auto& b){return a.startMs<b.startMs;});
+  return copy;
+ }
  bool Enabled(){std::lock_guard lock(mutex_);return enabled_;}
  void Submit(const std::string& speaker,const media::pipeline::AudioFrame& frame){
   std::lock_guard lock(mutex_);if(!enabled_)return;
   if(frame.sample_rate!=48000||frame.channels!=1||frame.format!=media::pipeline::AudioSampleFormat::S16||frame.data.size()%2){status_=AiMessage::AudioFormat;return;}
-  if(frame.data.size()>480000||(!buffers_.count(speaker)&&buffers_.size()>=6))return;
-  auto& pcm=buffers_[speaker];pcm.append(reinterpret_cast<const char*>(frame.data.data()),frame.data.size());
-  if(pcm.size()>=480000){if(jobs_.size()<8){jobs_.push_back({generation_,false,speaker,Wave(pcm.substr(0,480000))});wake_.notify_one();}else status_=AiMessage::Dropped;pcm.erase(0,480000);}
+  if(frame.data.empty()||frame.data.size()>ChunkBytes||(!buffers_.count(speaker)&&buffers_.size()>=6))return;
+  const auto now=captureClock_();
+  if(!origin_)origin_=now;
+  const auto position=Position(now);
+  auto& block=buffers_.try_emplace(speaker,AudioBlock{position,{}}).first->second;
+  // Tolerate capture jitter. A longer interruption starts a fresh block rather
+  // than joining partial speech across a muted microphone or a disconnected peer.
+  const auto expected=block.start+std::int64_t(block.pcm.size()/2);
+  if(position>expected+12000){block.pcm.clear();block.start=position;}
+  block.pcm.append(reinterpret_cast<const char*>(frame.data.data()),frame.data.size());
+  latestSamples_=std::max(latestSamples_,block.start+std::int64_t(block.pcm.size()/2));
+  if(block.pcm.size()>=ChunkBytes){
+   if(jobs_.size()<8){
+    Job job{generation_,false,speaker,Wave(block.pcm.substr(0,ChunkBytes))};
+    job.startMs=block.start/48;
+    jobs_.push_back(std::move(job));wake_.notify_one();
+   }else status_=AiMessage::Dropped;
+   // Failed, silent and dropped chunks consume the same capture time as speech.
+   block.start+=ChunkSamples;block.pcm.erase(0,ChunkBytes);
+  }
  }
  bool Translate(const std::string& language){std::lock_guard lock(mutex_);if(language!="zh"&&language!="en"&&language!="ja"&&language!="ko"&&language!="es")return false;if(!ReadyForText())return false;summaryPending_=true;Job job{generation_,true,"",transcript_};job.language=language;jobs_.push_back(std::move(job));status_=AiMessage::Translating;wake_.notify_one();return true;}
  bool Speak(){std::lock_guard lock(mutex_);if(summary_.empty()){status_=AiMessage::NoSummary;return false;}if(summaryPending_||jobs_.size()>=8){status_=AiMessage::Busy;return false;}if(std::count_if(summary_.begin(),summary_.end(),[](unsigned char c){return (c&0xc0)!=0x80;})>4000){status_=AiMessage::SpeechLimit;return false;}Job job{generation_,true,"",summary_};job.speech=true;job.speechEpoch=speechEpoch_;summaryPending_=true;speechPending_=true;jobs_.push_back(std::move(job));status_=AiMessage::VoicePending;wake_.notify_one();return true;}
@@ -54,10 +92,32 @@ public:
 
  std::string ArchiveText(){std::lock_guard lock(mutex_);if(transcript_.empty()&&summary_.empty()&&translation_.empty()&&keywords_.empty()&&autoTranslation_.empty())return {};std::string result=transcript_;auto append=[&](const wchar_t* title,const std::string& value){if(!value.empty())result+="\r\n## "+UiUtf8(title)+"\r\n"+value+"\r\n";};append(UiLabel(L"\u6458\u8981\u4e0e\u5f85\u529e",L"Summary and actions"),summary_);append(UiLabel(L"\u7ffb\u8bd1",L"Translation"),translation_);append(UiLabel(L"\u5173\u952e\u8bcd",L"Keywords"),keywords_);append(UiLabel(L"\u81ea\u52a8\u7ffb\u8bd1",L"Automatic translation"),autoTranslation_);return result;}
 private:
+ struct AudioBlock {std::int64_t start;std::string pcm;};
+ std::int64_t Position(Clock::time_point now)const{
+  return originSamples_+std::chrono::duration_cast<Samples>(now-*origin_).count();
+ }
+ void SetEnabledLocked(bool on){
+  if(enabled_&&origin_){
+   const auto now=captureClock_();
+   originSamples_=std::max(latestSamples_,Position(now));
+   origin_=now;
+  }
+  enabled_=on;++generation_;
+  if(!on){autoLanguage_.clear();++autoEpoch_;}
+  buffers_.clear();jobs_.clear();speech_.clear();captions_.clear();
+  summaryPending_=false;speechPending_=false;++speechEpoch_;error_.clear();
+  status_=on?AiMessage::Enabled:AiMessage::Stopped;
+ }
  struct CaptionEntry {Caption text;std::chrono::steady_clock::time_point updated;std::uint64_t serial;};
- std::map<std::string,CaptionEntry> captions_;std::uint64_t captionSerial_=0;
+ std::map<std::string,CaptionEntry> captions_;
+ // Append order provides a one-based serial for delayed translation jobs.
+ std::vector<SessionCue> cues_;
+ std::size_t cueTranslationBytes_=0;
+ std::uint64_t sessionId_=1;
+ std::optional<Clock::time_point> origin_;
+ std::int64_t originSamples_=0,latestSamples_=0;
  bool ReadyForText(){if(transcript_.empty()){status_=AiMessage::NoTranscript;return false;}if(summaryPending_||jobs_.size()>=8){status_=AiMessage::Busy;return false;}return true;}
- struct Job {std::uint64_t generation;bool summary;std::string speaker,body;std::string language;bool speech=false;bool keywords=false;std::uint64_t autoEpoch=0,captionSerial=0,speechEpoch=0;};
+ struct Job {std::uint64_t generation;bool summary;std::string speaker,body;std::string language;bool speech=false;bool keywords=false;std::uint64_t autoEpoch=0,captionSerial=0,speechEpoch=0;std::int64_t startMs=0;};
  struct Handle{HINTERNET h{};~Handle(){if(h)WinHttpCloseHandle(h);}operator HINTERNET()const{return h;}};
  static Reply Http(const std::wstring& path,const std::string& body,const std::wstring& contentType){
   Handle session{WinHttpOpen(L"LumaLive/1",WINHTTP_ACCESS_TYPE_NO_PROXY,nullptr,nullptr,0)};
@@ -103,17 +163,40 @@ private:
    if(job.summary&&!job.autoEpoch)summaryPending_=false;if(job.speech)speechPending_=false;
    if(!result.ok){error_=result.text;status_=AiMessage::RequestFailed;continue;}
    error_.clear();
-   if(job.autoEpoch){auto caption=captions_.find(job.speaker);if(caption!=captions_.end()&&caption->second.serial==job.captionSerial)caption->second.text.translated=result.text;
-    if(autoTranslation_.size()+result.text.size()+2<=64000)autoTranslation_+=result.text+"\r\n";else status_=AiMessage::Dropped;}
+   if(job.autoEpoch){
+    if(!job.captionSerial||job.captionSerial>cues_.size())continue;
+    auto& cue=cues_[job.captionSerial-1];
+    if(cue.speaker!=job.speaker)continue;
+    // Changing the target language clears the display, not this session budget.
+    if(result.text.size()+2>64000-cueTranslationBytes_){status_=AiMessage::Dropped;continue;}
+    cueTranslationBytes_+=result.text.size()+2;
+    cue.translated=result.text;
+    auto caption=captions_.find(job.speaker);
+    if(caption!=captions_.end()&&caption->second.serial==job.captionSerial)
+     caption->second.text.translated=result.text;
+    autoTranslation_+=result.text+"\r\n";
+   }
    else if(job.speech){speech_=std::move(result.text);status_=AiMessage::VoiceReady;}
    else if(job.keywords){keywords_=result.text;status_=AiMessage::KeywordsReady;}
    else if(!job.language.empty()){translation_=result.text;status_=AiMessage::TranslationReady;}
    else if(job.summary){summary_=result.text;status_=AiMessage::SummaryReady;}
    else if(result.text.find_first_not_of(" \r\n\t")==std::string::npos){captions_.erase(job.speaker);status_=AiMessage::Transcribing;}
-   else if(transcript_.size()+job.speaker.size()+result.text.size()+6<=64000){transcript_+="["+job.speaker+"] "+result.text+"\r\n";captions_[job.speaker]={{result.text,{}},std::chrono::steady_clock::now(),++captionSerial_};status_=AiMessage::Transcribing;if(!autoLanguage_.empty()){if(jobs_.size()<8){Job translation{generation_,true,job.speaker,"["+job.speaker+"] "+result.text};translation.captionSerial=captionSerial_;translation.language=autoLanguage_;translation.autoEpoch=autoEpoch_;jobs_.push_back(std::move(translation));wake_.notify_one();}else status_=AiMessage::Dropped;}}
-   else{enabled_=false;autoLanguage_.clear();++autoEpoch_;buffers_.clear();jobs_.clear();summaryPending_=false;speechPending_=false;speech_.clear();++speechEpoch_;status_=AiMessage::Limit;}
+   else if(transcript_.size()+job.speaker.size()+result.text.size()+6<=64000){
+    transcript_+="["+job.speaker+"] "+result.text+"\r\n";
+    cues_.push_back({job.startMs,job.startMs+5000,job.speaker,result.text,{}});
+    const auto serial=cues_.size();
+    captions_[job.speaker]={{result.text,{}},Clock::now(),serial};status_=AiMessage::Transcribing;
+    if(!autoLanguage_.empty()){
+     if(jobs_.size()<8){
+      Job translation{generation_,true,job.speaker,"["+job.speaker+"] "+result.text};
+      translation.captionSerial=serial;translation.language=autoLanguage_;translation.autoEpoch=autoEpoch_;
+      jobs_.push_back(std::move(translation));wake_.notify_one();
+     }else status_=AiMessage::Dropped;
+    }
+   }
+   else{SetEnabledLocked(false);status_=AiMessage::Limit;}
   }}
- Transport transport_;std::mutex mutex_;std::condition_variable wake_;std::deque<Job> jobs_;std::map<std::string,std::string> buffers_;
+ Transport transport_;std::function<Clock::time_point()> captureClock_;std::mutex mutex_;std::condition_variable wake_;std::deque<Job> jobs_;std::map<std::string,AudioBlock> buffers_;
  bool quit_=false,enabled_=false,summaryPending_=false,speechPending_=false;std::uint64_t generation_=0,autoEpoch_=1,speechEpoch_=1;std::string autoLanguage_,autoTranslation_;std::string transcript_,summary_,translation_,speech_,keywords_,error_;AiMessage status_=AiMessage::Off;std::thread worker_;
 };
 }
