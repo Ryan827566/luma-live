@@ -37,7 +37,7 @@ public:
   stopSpeech_=add(L"BUTTON",UiLabel(L"\u505c\u6b62\u6717\u8bfb",L"Stop reading"),WS_TABSTOP,8);
   keywords_=add(L"BUTTON",UiLabel(L"\u63d0\u53d6\u5173\u952e\u8bcd",L"Extract keywords"),WS_TABSTOP,9);
   autoTranslate_=add(L"BUTTON",UiLabel(L"\u5f00\u542f\u81ea\u52a8\u7ffb\u8bd1",L"Start auto translation"),WS_TABSTOP,10);
-  text_=add(L"EDIT",L"",WS_TABSTOP|WS_BORDER|WS_VSCROLL|ES_MULTILINE|ES_AUTOVSCROLL|ES_READONLY,4);
+  text_=add(L"EDIT",L"",WS_TABSTOP|WS_BORDER|WS_VSCROLL|ES_MULTILINE|ES_AUTOVSCROLL|ES_READONLY|ES_NOHIDESEL,4);
   SetAccessibleName(language_,UiLabel(L"翻译目标语言",L"Translation language"));
   SetAccessibleName(text_,UiLabel(L"会话记录与生成结果",L"Transcript and generated results"));
   for(auto [id,label]:{std::pair{11,UiLabel(L"当前会话",L"Session")},std::pair{12,UiLabel(L"历史记录",L"History")},std::pair{13,UiLabel(L"服务设置",L"Service settings")},std::pair{14,UiLabel(L"保存记录",L"Save record")},std::pair{18,UiLabel(L"返回会话",L"Back to session")},std::pair{26,UiLabel(L"保存设置",L"Save settings")}})extra_[id]=add(L"BUTTON",label,WS_TABSTOP,id);
@@ -52,6 +52,15 @@ public:
   extra_[48]=add(L"BUTTON",UiLabel(L"搜索",L"Search"),WS_TABSTOP,48);
   extra_[49]=add(L"BUTTON",UiLabel(L"清除",L"Clear"),WS_TABSTOP,49);
   extra_[50]=add(L"STATIC",UiLabel(L"搜索内容或日期 · 最近 1000 条记录",L"Search content or date · Latest 1,000 records"),0,50);
+  extra_[51]=add(L"EDIT",L"",WS_TABSTOP|WS_BORDER|ES_AUTOHSCROLL,51);
+  extra_[52]=add(L"BUTTON",UiLabel(L"上一处",L"Previous"),WS_TABSTOP,52);
+  extra_[53]=add(L"BUTTON",UiLabel(L"下一处",L"Next"),WS_TABSTOP,53);
+  extra_[54]=add(L"BUTTON",UiLabel(L"回到最新",L"Latest"),WS_TABSTOP,54);
+  extra_[55]=add(L"STATIC",L"",SS_CENTERIMAGE|SS_NOPREFIX|SS_ENDELLIPSIS,55);
+  const auto findHint=UiLabel(L"查找当前会话 (Ctrl+F)",L"Find in session (Ctrl+F)");
+  SendMessageW(extra_[51],EM_SETLIMITTEXT,256,0);
+  SendMessageW(extra_[51],EM_SETCUEBANNER,TRUE,reinterpret_cast<LPARAM>(findHint));
+  SetAccessibleName(extra_[51],findHint);
   SendMessageW(extra_[47],EM_SETLIMITTEXT,256,0);
   SetAccessibleName(extra_[47],UiLabel(L"搜索历史记录",L"Search saved records"));
   SendMessageW(extra_[43],EM_SETLIMITTEXT,32760,0);
@@ -74,7 +83,11 @@ public:
   const wchar_t* labels[]={UiLabel(L"服务地址",L"Service URL"),UiLabel(L"访问密钥",L"API key"),UiLabel(L"语音识别模型",L"Transcription model"),UiLabel(L"摘要与翻译模型",L"Summary and translation model"),UiLabel(L"朗读模型（选填）",L"Speech model (optional)"),UiLabel(L"朗读音色（选填）",L"Voice (optional)")};
   for(int i=0;i<6;++i){extra_[30+i]=add(L"STATIC",labels[i],0,30+i);extra_[20+i]=add(L"EDIT",L"",WS_TABSTOP|WS_BORDER|ES_AUTOHSCROLL|(i==1?ES_PASSWORD:0),20+i);SendMessageW(extra_[20+i],EM_SETLIMITTEXT,8192,0);SetAccessibleName(extra_[20+i],labels[i]);}
   // Tab order follows the row-major sequence used by Layout.
-  for(HWND control:{toggle_,summary_,keywords_,speak_,language_,translate_,autoTranslate_,stopSpeech_,text_})SetWindowPos(control,HWND_BOTTOM,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+  for(HWND control:{toggle_,summary_,keywords_,speak_,language_,translate_,autoTranslate_,stopSpeech_,
+                    extra_[51],extra_[52],extra_[53],extra_[54],text_}){
+   SetWindowPos(control,HWND_BOTTOM,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+   SetWindowSubclass(control,SessionKeys,74,reinterpret_cast<DWORD_PTR>(this));
+  }
   for(int id:{13,12,11})SetWindowPos(extra_[id],HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
   SetWindowPos(extra_[14],HWND_BOTTOM,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
   for(int id:{20,21,22,23,24,25,26,28,40,41})SetWindowPos(extra_[id],HWND_BOTTOM,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
@@ -82,7 +95,7 @@ public:
   SendMessageW(text_,EM_SETLIMITTEXT,200000,0);Layout();SetTimer(window_,1,300,nullptr);Refresh();ShowWindow(window_,SW_SHOW);
  }
  void Place(RECT r){if(window_){UpdateDpi();MoveWindow(window_,r.left,r.top,r.right-r.left,r.bottom-r.top,TRUE);}}
- void Hide(){if(window_){CancelArchiveDelete(false);ShowWindow(window_,SW_HIDE);}}
+ void Hide(){if(window_){ClearSessionFind();CancelArchiveDelete(false);ShowWindow(window_,SW_HIDE);}}
  void Close(){health_.Invalidate();shownHealth_.clear();session.Enable(false);if(!speech_.empty()){PlaySoundW(nullptr,nullptr,0);speech_.clear();}if(window_)DestroyWindow(window_);}
 private:
  Context context_;
@@ -181,7 +194,62 @@ private:
   if(result->skipped)archiveSearchStatus_+=L" · "+std::to_wstring(result->skipped)+UiLabel(L" 条记录无法读取",L" unreadable records skipped");
   PopulateArchives();
  }
- int page_{11};bool settingsLoaded_{false},settingsDirty_{false},loadingSettings_{false};std::array<HWND,51> extra_{};std::vector<SessionArchive::Entry> archives_;std::string archiveDeleteId_;
+ int page_{11};bool settingsLoaded_{false},settingsDirty_{false},loadingSettings_{false};std::array<HWND,56> extra_{};std::vector<SessionArchive::Entry> archives_;std::string archiveDeleteId_;
+ bool findComposing_{false},findMissed_{false},shortHeading_{false};
+ void UpdateFindHeading(){
+  if(!extra_[55])return;
+  SetWindowTextW(extra_[55],findMissed_?UiLabel(L"未找到匹配项",L"No matches"):
+   shortHeading_?UiLabel(L"会话记录",L"Transcript"):UiLabel(L"会话记录与生成结果",L"Transcript and generated results"));
+ }
+ void SetFindMissed(bool missed){
+  if(findMissed_==missed)return;
+  findMissed_=missed;UpdateFindHeading();
+ }
+ void ClearSessionFind(){
+  findComposing_=false;
+  if(extra_[51]){
+   if(GetWindowTextLengthW(extra_[51]))SetWindowTextW(extra_[51],L"");
+   // Even an empty field can retain the last deleted query for Undo.
+   if(SendMessageW(extra_[51],EM_CANUNDO,0,0))SendMessageW(extra_[51],EM_EMPTYUNDOBUFFER,0,0);
+  }
+  SetFindMissed(false);
+ }
+ bool SessionFindVisible()const{
+  return page_==11&&window_&&text_&&extra_[51]&&(GetWindowLongPtrW(window_,GWL_STYLE)&WS_VISIBLE);
+ }
+ void FindInSession(bool backwards){
+  if(!SessionFindVisible()||findComposing_)return;
+  const auto query=Field(51);
+  if(query.empty()){SetFocus(extra_[51]);return;}
+  SetFindMissed(!FindTranscript(text_,query,backwards));
+ }
+ static LRESULT CALLBACK SessionKeys(HWND h,UINT message,WPARAM w,LPARAM l,UINT_PTR id,DWORD_PTR data){
+  auto self=reinterpret_cast<AiPanel*>(data);
+  if(message==WM_NCDESTROY){RemoveWindowSubclass(h,SessionKeys,id);return DefSubclassProc(h,message,w,l);}
+  if(h==self->extra_[51]){
+   if(message==WM_IME_STARTCOMPOSITION)self->findComposing_=true;
+   if(message==WM_IME_ENDCOMPOSITION||message==WM_KILLFOCUS)self->findComposing_=false;
+  }
+  if((message==WM_KEYDOWN||message==WM_GETDLGCODE||message==WM_CHAR)&&
+     !self->findComposing_&&self->SessionFindVisible()){
+   const bool edit=h==self->extra_[51]||h==self->text_;
+   if(message==WM_CHAR&&(w==6||(edit&&w==VK_RETURN)))return 0;
+   const auto keyMessage=message==WM_GETDLGCODE?reinterpret_cast<const MSG*>(l):nullptr;
+   if(message==WM_KEYDOWN||(keyMessage&&keyMessage->message==WM_KEYDOWN)){
+    const auto key=keyMessage?keyMessage->wParam:w;
+    const bool focusFind=key=='F'&&(GetKeyState(VK_CONTROL)&0x8000)&&!(GetKeyState(VK_MENU)&0x8000);
+    if(focusFind||(edit&&key==VK_RETURN)){
+     if(keyMessage)return DefSubclassProc(h,message,w,l)|DLGC_WANTMESSAGE;
+     if(!(l&(LPARAM(1)<<30))){
+      if(focusFind){SetFocus(self->extra_[51]);SendMessageW(self->extra_[51],EM_SETSEL,0,-1);}
+      else self->FindInSession((GetKeyState(VK_SHIFT)&0x8000)!=0);
+     }
+     return 0;
+    }
+   }
+  }
+  return DefSubclassProc(h,message,w,l);
+ }
  void CancelArchiveDelete(bool focus){if(archiveDeleteId_.empty())return;archiveDeleteId_.clear();Layout();if(focus)SetFocus(extra_[36]);}
  static LRESULT CALLBACK ArchiveKeys(HWND h,UINT message,WPARAM w,LPARAM l,UINT_PTR id,DWORD_PTR data){
   auto self=reinterpret_cast<AiPanel*>(data);
@@ -205,8 +273,15 @@ private:
  void LoadSettings(){if(settingsDirty_)return;health_.Invalidate();AiProviderSettings config;std::wstring error;loadingSettings_=true;bool ok=LoadAiProviderSettings(config,error);auto fields=ProviderSettingsDetail::Fields(config);for(int i=0;i<6;++i)SetWindowTextW(extra_[20+i],fields[i]->c_str());loadingSettings_=false;settingsLoaded_=true;SetWindowTextW(extra_[27],ok?UiLabel(L"密钥将加密保存在当前 Windows 用户下。保存后，本地 AI 服务将在下一次请求时读取。",L"The key is encrypted for this Windows user. The local AI service reads saved settings on its next request."):error.c_str());}
  void LoadArchive(){auto index=SendMessageW(extra_[16],CB_GETCURSEL,0,0);std::string text;std::wstring error;if(index>=0&&size_t(index)<archives_.size()&&SessionArchive::Load(ArchiveContext(),archives_[index].id,text,error)){SetWindowTextW(extra_[17],DisplayLines(Wide(text)).c_str());SetWindowTextW(extra_[19],archiveFiltered_?archiveSearchStatus_.c_str():UiLabel(L"已保存到本机，仅当前工作区的记录显示在这里。",L"Saved on this computer. Only records from this workspace are listed."));}else{SetWindowTextW(extra_[17],L"");SetWindowTextW(extra_[19],error.empty()?(archiveFiltered_?archiveSearchStatus_.c_str():UiLabel(L"暂无记录。在当前会话中选择“保存记录”后，可在这里重新查看。",L"No saved records. Choose Save record in a session to find it here later.")):error.c_str());}UpdateTranscriptScrollbar(extra_[17]);}
  void RefreshArchives(){std::wstring error;archives_=SessionArchive::List(ArchiveContext(),error);SendMessageW(extra_[16],CB_RESETCONTENT,0,0);for(const auto& entry:archives_)SendMessageW(extra_[16],CB_ADDSTRING,0,reinterpret_cast<LPARAM>(entry.title.c_str()));EnableWindow(extra_[16],!archives_.empty());if(!archives_.empty())SendMessageW(extra_[16],CB_SETCURSEL,0,0);LoadArchive();if(!error.empty())SetWindowTextW(extra_[19],error.c_str());}
- void SwitchPage(int page){archiveDeleteId_.clear();page_=page;if(page==12&&!archiveFiltered_&&!SearchBusy())RefreshArchives();if(page==13){LoadSettings();RefreshService();RefreshHealth();}Layout();SetFocus(extra_[page]);}
+ void SwitchPage(int page){if(page_==11&&page!=11)ClearSessionFind();archiveDeleteId_.clear();page_=page;if(page==12&&!archiveFiltered_&&!SearchBusy())RefreshArchives();if(page==13){LoadSettings();RefreshService();RefreshHealth();}Layout();SetFocus(extra_[page]);}
  bool ExtraCommand(WPARAM w){const int id=LOWORD(w);
+  if(id==51){if(HIWORD(w)==EN_CHANGE)SetFindMissed(false);return true;}
+  if(id>=52&&id<=54){
+   if(HIWORD(w)!=BN_CLICKED||!SessionFindVisible())return true;
+   if(id==54){SetFindMissed(false);FollowTranscript(text_);}
+   else FindInSession(id==52);
+   return true;
+  }
   if(id==48){StartArchiveSearch();return true;}if(id==49){ClearArchiveSearch();return true;}
   if(id==44){
    if(page_!=12||SearchBusy()||!archiveDeleteId_.empty()||!IsWindowEnabled(extra_[44]))return true;
@@ -237,10 +312,10 @@ if(id>=11&&id<=13){SwitchPage(id);return true;}if(id==18){SwitchPage(11);return 
   if(id==26){if(page_!=13)return true;AiProviderSettings config;auto fields=ProviderSettingsDetail::Fields(config);for(int i=0;i<6;++i)*fields[i]=Field(20+i);std::wstring error;if(SaveAiProviderSettings(config,error)){settingsDirty_=false;health_.Invalidate();error=UiLabel(L"设置已保存。尚未验证真实服务连接；请确认本地 AI 服务已运行。",L"Settings saved. Connection is not yet verified; ensure the local AI service is running.");}SetWindowTextW(extra_[27],error.c_str());RefreshHealth();Layout();return true;}if(id==28){if(page_!=13)return true;if(!settingsDirty_)health_.Check();RefreshHealth();return true;}return false;
  }
 
- UINT dpi_{96};HFONT title_{};HBRUSH background_=CreateSolidBrush(UiTheme::Background),editBackground_=CreateSolidBrush(UiTheme::Surface);int transcriptY_{300};
+ UINT dpi_{96};HFONT title_{};HBRUSH background_=CreateSolidBrush(UiTheme::Background),editBackground_=CreateSolidBrush(UiTheme::Surface);
  int S(int value)const{return MulDiv(value,int(dpi_),96);}
  void UpdateDpi(){const auto next=GetDpiForWindow(window_);if(next==dpi_)return;dpi_=next;auto old=font_;font_=UiTheme::Font(S(14));if(title_)DeleteObject(title_);title_=UiTheme::Font(S(24),600);for(HWND child=GetWindow(window_,GW_CHILD);child;child=GetWindow(child,GW_HWNDNEXT))SendMessageW(child,WM_SETFONT,reinterpret_cast<WPARAM>(font_),TRUE);if(old)DeleteObject(old);Layout();}
- void Paint(HDC dc){RECT r;GetClientRect(window_,&r);UiTheme::Fill(dc,r,UiTheme::Background);SetBkMode(dc,TRANSPARENT);SetTextColor(dc,UiTheme::Text);auto old=SelectObject(dc,title_);RECT label{S(28),S(24),r.right-S(28),S(62)};DrawTextW(dc,UiLabel(L"\u667a\u80fd\u52a9\u624b",L"AI assistant"),-1,&label,DT_SINGLELINE|DT_VCENTER);SelectObject(dc,font_);SetTextColor(dc,UiTheme::Muted);label={S(28),S(65),r.right-S(28),S(90)};DrawTextW(dc,(context_==Context::Meeting?UiLabel(L"当前工作区：视频会议 · 记录与通话工作区独立",L"Meeting workspace · Records are separate from calls"):UiLabel(L"当前工作区：视频通话 · 记录与会议工作区独立",L"Call workspace · Records are separate from meetings")),-1,&label,DT_SINGLELINE|DT_END_ELLIPSIS);if(page_==11){label={S(28),S(transcriptY_-30),r.right-S(28),S(transcriptY_-6)};DrawTextW(dc,UiLabel(L"\u4f1a\u8bdd\u8bb0\u5f55\u4e0e\u751f\u6210\u7ed3\u679c",L"Transcript and generated results"),-1,&label,DT_SINGLELINE);}SelectObject(dc,old);}
+ void Paint(HDC dc){RECT r;GetClientRect(window_,&r);UiTheme::Fill(dc,r,UiTheme::Background);SetBkMode(dc,TRANSPARENT);SetTextColor(dc,UiTheme::Text);auto old=SelectObject(dc,title_);RECT label{S(28),S(24),r.right-S(28),S(62)};DrawTextW(dc,UiLabel(L"\u667a\u80fd\u52a9\u624b",L"AI assistant"),-1,&label,DT_SINGLELINE|DT_VCENTER);SelectObject(dc,font_);SetTextColor(dc,UiTheme::Muted);label={S(28),S(65),r.right-S(28),S(90)};DrawTextW(dc,(context_==Context::Meeting?UiLabel(L"当前工作区：视频会议 · 记录与通话工作区独立",L"Meeting workspace · Records are separate from calls"):UiLabel(L"当前工作区：视频通话 · 记录与会议工作区独立",L"Call workspace · Records are separate from meetings")),-1,&label,DT_SINGLELINE|DT_END_ELLIPSIS);SelectObject(dc,old);}
 
  std::uint64_t speechRevision_{0};
  HWND window_{},note_{},toggle_{},summary_{},text_{},language_{},translate_{},speak_{},stopSpeech_{},keywords_{},autoTranslate_{};HFONT font_{};std::string shown_,speech_;
@@ -252,9 +327,10 @@ if(id>=11&&id<=13){SwitchPage(id);return true;}if(id==18){SwitchPage(11);return 
  void Layout(){
   if(!text_)return;RECT r{};GetClientRect(window_,&r);
   const int width=MulDiv(r.right,96,int(dpi_)),height=MulDiv(r.bottom,96,int(dpi_));
-  const int margin=28,gap=8,rowPitch=48,contentWidth=std::max(1,width-2*margin);
+  const int margin=28,gap=8,contentWidth=std::max(1,width-2*margin);
   auto position=[&](HWND h,int x,int y,int w,int ht){MoveWindow(h,S(x),S(y),S(std::max(1,w)),S(std::max(1,ht)),TRUE);};
   for(int id=1;id<=10;++id)ShowWindow(GetDlgItem(window_,id),page_==11?SW_SHOW:SW_HIDE);
+  for(int id=51;id<=55;++id)ShowWindow(extra_[id],page_==11?SW_SHOW:SW_HIDE);
   for(int id=11;id<51;++id){if(!extra_[id])continue;const bool show=id<=13||(page_==11&&(id==14||id==15))||(page_==12&&((id>=16&&id<=19)||(id>=36&&id<=39)||id>=43))||(page_==13&&((id>=20&&id<=35)||(id>=40&&id<=42)));ShowWindow(extra_[id],show?SW_SHOW:SW_HIDE);}
   for(int i=0;i<3;++i)position(extra_[11+i],margin+i*156,102,148,36);
   if(page_==12){
@@ -305,11 +381,22 @@ if(id>=11&&id<=13){SwitchPage(id);return true;}if(id==18){SwitchPage(11);return 
    minCell=logicalCeil(widest)+32;SelectObject(dc,old);ReleaseDC(window_,dc);
   }
   const int cols=std::clamp((contentWidth+gap)/(minCell+gap),2,4),cell=(contentWidth-gap*(cols-1))/cols;
-  const int actionsY=160+noteHeight+16,rows=(8+cols-1)/cols;
-  auto move=[&](HWND h,int x,int y,int w,int ht){MoveWindow(h,S(x),S(y),S(std::max(1,w)),S(std::max(1,ht)),TRUE);};
-  move(note_,margin,160,contentWidth,noteHeight);UiTheme::SetComboDpi(language_,dpi_);
-  for(int i=0;i<8;++i)move(actions[i],margin+(i%cols)*(cell+gap),actionsY+(i/cols)*rowPitch,cell,i==4?180:36);
-  transcriptY_=actionsY+rows*rowPitch+30;move(text_,margin,transcriptY_,contentWidth,height-transcriptY_-78);
+  const bool compact=height<600;
+  const int noteY=compact?146:160,rowPitch=compact?42:48;
+  const int actionsY=noteY+noteHeight+(compact?8:16),rows=(8+cols-1)/cols;
+  position(note_,margin,noteY,contentWidth,noteHeight);UiTheme::SetComboDpi(language_,dpi_);
+  for(int i=0;i<8;++i)position(actions[i],margin+(i%cols)*(cell+gap),actionsY+(i/cols)*rowPitch,cell,i==4?180:36);
+  // Keep find controls on the transcript heading row, independent of history and save feedback.
+  shortHeading_=contentWidth<710;
+  const int headingWidth=shortHeading_?96:228,buttonWidth=84;
+  const int findY=actionsY+(rows-1)*rowPitch+36+gap,findX=margin+headingWidth+gap;
+  const int firstButton=width-margin-3*buttonWidth-2*gap;
+  UpdateFindHeading();
+  position(extra_[55],margin,findY,headingWidth,34);
+  position(extra_[51],findX,findY,firstButton-gap-findX,34);
+  for(int i=0;i<3;++i)position(extra_[52+i],firstButton+i*(buttonWidth+gap),findY,buttonWidth,34);
+  const int transcriptY=findY+34+gap;
+  position(text_,margin,transcriptY,contentWidth,height-transcriptY-78);
   UpdateTranscriptScroll();InvalidateRect(window_,nullptr,FALSE);
  }
 
@@ -327,13 +414,13 @@ if(id>=11&&id<=13){SwitchPage(id);return true;}if(id==18){SwitchPage(11);return 
    case WM_PRINTCLIENT:self->Paint(reinterpret_cast<HDC>(w));return 0;
    case WM_MEASUREITEM:{auto d=reinterpret_cast<MEASUREITEMSTRUCT*>(l);if(d->CtlType==ODT_COMBOBOX){d->itemHeight=self->S(30);return TRUE;}break;}
    case WM_DRAWITEM:{auto d=reinterpret_cast<DRAWITEMSTRUCT*>(l);if(d->CtlType==ODT_COMBOBOX){UiTheme::DrawComboItem(*d,self->font_);return TRUE;}UiTheme::DrawButton(*d,self->font_,d->CtlID==2||d->CtlID==26,d->CtlID==self->page_,d->CtlID==8||d->CtlID==36||d->CtlID==38);return TRUE;}
-   case WM_CTLCOLORSTATIC:case WM_CTLCOLOREDIT:case WM_CTLCOLORLISTBOX:{auto dc=reinterpret_cast<HDC>(w);SetTextColor(dc,reinterpret_cast<HWND>(l)==self->note_?UiTheme::Muted:UiTheme::Text);const int id=GetDlgCtrlID(reinterpret_cast<HWND>(l));const bool edit=!(id==1||id==15||id==19||id==27||id==29||id>=30);SetBkColor(dc,edit?UiTheme::Surface:UiTheme::Background);return reinterpret_cast<LRESULT>(edit?self->editBackground_:self->background_);}
+   case WM_CTLCOLORSTATIC:case WM_CTLCOLOREDIT:case WM_CTLCOLORLISTBOX:{auto dc=reinterpret_cast<HDC>(w);const int id=GetDlgCtrlID(reinterpret_cast<HWND>(l));SetTextColor(dc,id==55&&self->findMissed_?UiTheme::Danger:(id==1||id==55?UiTheme::Muted:UiTheme::Text));const bool edit=id==51||!(id==1||id==15||id==19||id==27||id==29||id>=30);SetBkColor(dc,edit?UiTheme::Surface:UiTheme::Background);return reinterpret_cast<LRESULT>(edit?self->editBackground_:self->background_);}
 
    case WM_GETMINMAXINFO:reinterpret_cast<MINMAXINFO*>(l)->ptMinTrackSize={self->S(640),self->S(600)};return 0;
    case WM_TIMER:self->Refresh();return 0;
    case WM_COMMAND:if(self->ExtraCommand(w))return 0;if(self->page_!=11)return 0;if(LOWORD(w)==10){const char* langs[]={"en","zh","ja","ko","es"};auto index=SendMessageW(self->language_,CB_GETCURSEL,0,0);if(self->session.AutoTranslating())self->session.AutoTranslate("");else if(index>=0&&index<5)self->session.AutoTranslate(langs[index]);self->Refresh();}else if(LOWORD(w)==9){self->session.Keywords();self->Refresh();}else if(LOWORD(w)==7){self->session.Speak();}else if(LOWORD(w)==8){self->session.StopSpeech();PlaySoundW(nullptr,nullptr,0);self->speech_.clear();self->Refresh();}else if(LOWORD(w)==6){const char* langs[]={"en","zh","ja","ko","es"};auto index=SendMessageW(self->language_,CB_GETCURSEL,0,0);if(index>=0&&index<5)self->session.Translate(langs[index]);self->Refresh();}else if(LOWORD(w)==2){self->session.Enable(!self->session.Enabled());self->Refresh();}else if(LOWORD(w)==3){self->session.Summarize();self->Refresh();}return 0;
    case WM_CLOSE:self->Close();return 0;
-   case WM_DESTROY:self->searchState_->canceled=true;self->searchState_=std::make_shared<SearchState>();self->archiveFiltered_=false;self->clearSearchRequested_=false;self->searchComposing_=false;self->archiveSearchStatus_.clear();self->exportState_=std::make_shared<ExportState>();self->health_.Invalidate();self->shownHealth_.clear();self->shownService_.clear();if(!self->speech_.empty()){PlaySoundW(nullptr,nullptr,0);self->speech_.clear();}KillTimer(h,1);self->window_=nullptr;self->text_=nullptr;self->shown_.clear();self->page_=11;self->settingsLoaded_=false;self->settingsDirty_=false;self->loadingSettings_=false;self->archives_.clear();self->archiveDeleteId_.clear();self->extra_={};if(self->font_){DeleteObject(self->font_);self->font_=nullptr;}if(self->title_){DeleteObject(self->title_);self->title_=nullptr;}return 0;
+   case WM_DESTROY:self->findComposing_=false;self->findMissed_=false;self->searchState_->canceled=true;self->searchState_=std::make_shared<SearchState>();self->archiveFiltered_=false;self->clearSearchRequested_=false;self->searchComposing_=false;self->archiveSearchStatus_.clear();self->exportState_=std::make_shared<ExportState>();self->health_.Invalidate();self->shownHealth_.clear();self->shownService_.clear();if(!self->speech_.empty()){PlaySoundW(nullptr,nullptr,0);self->speech_.clear();}KillTimer(h,1);self->window_=nullptr;self->text_=nullptr;self->shown_.clear();self->page_=11;self->settingsLoaded_=false;self->settingsDirty_=false;self->loadingSettings_=false;self->archives_.clear();self->archiveDeleteId_.clear();self->extra_={};if(self->font_){DeleteObject(self->font_);self->font_=nullptr;}if(self->title_){DeleteObject(self->title_);self->title_=nullptr;}return 0;
   }
   return DefWindowProcW(h,message,w,l);
  }

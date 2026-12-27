@@ -5,6 +5,57 @@
 #include <stdexcept>
 using namespace luma::client::ui::preview;
 void require(bool ok, const char* message) { if (!ok) throw std::runtime_error(message); }
+bool selected(HWND edit, size_t position, size_t width) {
+    DWORD start = 0, end = 0;
+    SendMessageW(edit, EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
+    return start == position && end == position + width;
+}
+void CheckTranscriptSearch(HWND edit) {
+    auto first = [&] { return int(SendMessageW(edit, EM_GETFIRSTVISIBLELINE, 0, 0)); };
+    auto visible = [&](size_t position) {
+        const int line = int(SendMessageW(edit, EM_LINEFROMCHAR, position, 0));
+        return line >= first() && line < first() + TranscriptVisibleLines(edit);
+    };
+    require(!FindTranscript(edit, L"missing", false), "Matched text in empty transcript");
+    const std::wstring token = L"\u4e2d\u6587\U0001F600 [a.*]";
+    std::wstring text = L"\U0001F642 [abc]\r\n";
+    const auto top = text.size();
+    text += L"\u4e2d\u6587\U0001F600 [A.*]\r\n";
+    for (int i = 0; i < 60; ++i) text += L"intervening line\r\n";
+    const auto middle = text.size();
+    text += token + L"\r\nNext line\r\n";
+    for (int i = 0; i < 60; ++i) text += L"later line\r\n";
+    ReplaceTranscriptText(edit, text.c_str());
+    require(!visible(top) && !visible(middle), "Search setup did not start at tail");
+    require(FindTranscript(edit, token, false) && selected(edit, top, token.size()) && visible(top),
+            "Forward wrap, literal punctuation, case or UTF-16 offsets failed");
+    require(FindTranscript(edit, token, false) && selected(edit, middle, token.size()) && visible(middle),
+            "Next occurrence not selected and visible");
+    require(FindTranscript(edit, token, true) && selected(edit, top, token.size()) && visible(top),
+            "Previous occurrence did not start before the selection");
+    require(FindTranscript(edit, token, true) && selected(edit, middle, token.size()) && visible(middle),
+            "Previous occurrence did not wrap");
+    const int reading = first();
+    require(!FindTranscript(edit, L"", false) && !FindTranscript(edit, L"[a.+]", true) &&
+            selected(edit, middle, token.size()) && first() == reading,
+            "Empty or unmatched search moved the selection or viewport");
+    text += L"Inbound caption\r\n";
+    ReplaceTranscriptText(edit, text.c_str());
+    require(selected(edit, middle, token.size()) && first() == reading,
+            "Incoming caption interrupted search result");
+    const std::wstring across = token + L"\r\nNext";
+    require(FindTranscript(edit, token + L"\nNEXT", false) && selected(edit, middle, across.size()),
+            "LF query did not match a displayed CRLF with the correct width");
+    require(FindTranscript(edit, across, true) && selected(edit, middle, across.size()),
+            "Wrapped single CRLF match failed");
+    FollowTranscript(edit);
+    const int bottom = first();
+    require(selected(edit, text.size(), 0) && bottom > reading, "Follow did not clear search and jump to tail");
+    text += L"Following again\r\n";
+    ReplaceTranscriptText(edit, text.c_str());
+    require(selected(edit, text.size(), 0) && first() > bottom, "Append did not resume following");
+    ReplaceTranscriptText(edit, L"");
+}
 LRESULT CALLBACK ClosingParent(HWND h,UINT m,WPARAM w,LPARAM l){
     if(m==WM_COMMAND&&HIWORD(w)==EN_VSCROLL&&GetPropW(h,L"CloseOnScroll")){
         RemovePropW(h,L"CloseOnScroll");DestroyWindow(reinterpret_cast<HWND>(l));return 0;
@@ -20,6 +71,7 @@ int main() {
     ShowWindow(parent, SW_SHOWNOACTIVATE);
     auto first = [&] { return int(SendMessageW(edit, EM_GETFIRSTVISIBLELINE, 0, 0)); };
     try {
+        CheckTranscriptSearch(edit);
         std::wstring text;
         for (int i = 0; i < 100; ++i) text += L"Transcript line " + std::to_wstring(i) + L"\r\n";
         ReplaceTranscriptText(edit, text.c_str());
@@ -86,7 +138,16 @@ int main() {
         require(!(GetWindowLongW(edit, GWL_STYLE) & WS_VSCROLL), "Short transcript retained scrollbar");
         std::wstring longRecord;longRecord.reserve(210000);
         for(int i=0;i<70000;++i)longRecord+=L"x\r\n";
+        const auto lateHit = longRecord.size();
+        longRecord += L"late hit\r\n";
         ReplaceTranscriptText(edit,longRecord.c_str());
+        SendMessageW(edit, EM_SETSEL, 0, 0);
+        SendMessageW(edit, EM_LINESCROLL, 0, -first());
+        require(FindTranscript(edit, L"LATE HIT", false) && selected(edit, lateHit, 8) && first() > 65535,
+                "Long transcript search truncated selection or scroll position");
+        require(FindTranscript(edit, L"x", true) && selected(edit, lateHit - 3, 1),
+                "Previous search truncated the current selection to 16 bits");
+        FollowTranscript(edit);
         SendMessageW(edit,EM_LINESCROLL,0,-first());b=bar();
         thumb={(b.rcScrollBar.left+b.rcScrollBar.right)/2,b.rcScrollBar.top+(b.xyThumbTop+b.xyThumbBottom)/2};
         press(thumb);destination={thumb.x,b.rcScrollBar.bottom+80};ScreenToClient(edit,&destination);
@@ -131,7 +192,7 @@ int main() {
         SendMessageW(transient,WM_NCLBUTTONDOWN,HTVSCROLL,MAKELPARAM((b.rcScrollBar.left+b.rcScrollBar.right)/2,b.rcScrollBar.top+b.dxyLineButton/2));
         require(!IsWindow(transient),"Parent did not destroy the EDIT during its scroll notification");
         require(GetCapture()!=transient,"Destroyed scrollbar retained capture");DestroyWindow(closing);
-        std::cout << "PASS: native transcript wheel/selection/following and dark scrollbar arrows/page/drag/cancel/range\n";
+        std::cout << "PASS: native UTF-16 transcript search, wheel/selection/following and dark scrollbar arrows/page/drag/cancel/range\n";
     } catch (const std::exception& e) {
         std::cerr << e.what() << "\n"; DestroyWindow(parent); return 1;
     }

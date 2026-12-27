@@ -221,8 +221,14 @@ class StudioWindow {
             ai_.Hide();account_.Open(window_);account_.Place(R(0,40,width_,height_-40),dpi_);
             InvalidateRect(window_,nullptr,FALSE);return;
         }
-        if(meetingPage_){meetingPage_->SetDpi(dpi_);ShowWindow(meetingPage_->Handle(),meetingView_?SW_SHOW:SW_HIDE);meetingPage_->Assistant().Hide();}
-        ai_.Hide();
+        // Hide clears private search text. Preserve the active panel during resize.
+        const bool meetingAssistant = aiView_ && meetingAiContext_ && meetingPage_;
+        if(meetingPage_){
+            meetingPage_->SetDpi(dpi_);
+            ShowWindow(meetingPage_->Handle(),meetingView_?SW_SHOW:SW_HIDE);
+            if(!meetingAssistant)meetingPage_->Assistant().Hide();
+        }
+        if(!aiView_ || meetingAssistant)ai_.Hide();
         // Hiding invalidates user lookups. Keep the active account page visible during layout.
         if(!accountView_)account_.Hide();
         if(fullscreen_&&meetingView_&&meetingPage_){MoveWindow(meetingPage_->Handle(),0,0,rc.right,rc.bottom,TRUE);ShowWindow(surface_,SW_HIDE);ShowWindow(remoteSurface_,SW_HIDE);for(auto c:controls_)if(c)ShowWindow(c,SW_HIDE);return;}
@@ -237,7 +243,7 @@ class StudioWindow {
             else{auto& assistant=ActiveAssistant();assistant.Open(window_,true);assistant.Place(R(left_,40,width_-left_,height_-40));}
             InvalidateRect(window_,nullptr,FALSE);return;
         }
-        ai_.Hide();ShowWindow(surface_,SW_SHOW);
+        ShowWindow(surface_,SW_SHOW);
         const int x=left_+24, end=width_-right_-24, total=end-x, deck=(total-16)/2;
         const int deckHeight=std::clamp(deck*9/16,96,std::max(96,height_-546));
         preview_=R(x,130,deck,deckHeight);remotePreview_=R(x+deck+16,130,deck,deckHeight);

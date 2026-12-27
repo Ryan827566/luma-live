@@ -155,7 +155,7 @@ try:
     assert u.SendMessageW(language_combo, 0x147, 0, 0) == 0, "Styled combo lost reverse selection"
     assert u.GetDlgItem(child, 9), "Keyword extraction action missing"
     u.GetNextDlgTabItem.argtypes = [w.HWND, w.HWND, w.BOOL]; u.GetNextDlgTabItem.restype = w.HWND
-    order = (2, 3, 9, 7, 5, 6, 10, 8, 4)
+    order = (2, 3, 9, 7, 5, 6, 10, 8, 51, 52, 53, 54, 4)
     for previous, following in zip(order, order[1:]):
         assert u.GetNextDlgTabItem(child, u.GetDlgItem(child, previous), False) == u.GetDlgItem(child, following), "AI Tab order differs from visual order"
         assert u.GetNextDlgTabItem(child, u.GetDlgItem(child, following), True) == u.GetDlgItem(child, previous), "AI reverse Tab order differs"
