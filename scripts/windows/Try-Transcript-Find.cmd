@@ -12,6 +12,12 @@ if not exist "%sample%" (
     echo Build the Release target luma_transcript_panel_tests first.
     exit /b 1
 )
+if /i "%~1"=="--captions" (
+    echo Offline captions. Export VTT saves a plain text file only after confirmation.
+    "%sample%" --captions
+    if errorlevel 1 exit /b 1
+    exit /b 0
+)
 if /i "%~1"=="--verify" (
     "%sample%"
     if errorlevel 1 exit /b 1

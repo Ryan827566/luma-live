@@ -62,8 +62,48 @@ void CheckKeys(HWND root, HWND panel, HWND text, const std::wstring& sample) {
     SetWindowTextW(query, L"temporary search");
 }
 
-void Run(AiPanel::Context context, bool interactive) {
-    AiPanel assistant(context);
+// The demonstration uses the production audio queue, cue timing and file writer.
+// Only the recognition/translation provider is replaced in this test executable.
+SessionAi::Transport OfflineProvider() {
+    return [block = size_t{}, translation = size_t{}](
+        const std::wstring& path, const std::string& body, const std::wstring&) mutable {
+        static const std::array<std::string, 3> originals{
+            "发布计划 <A> & B", "检查双向字幕", "明天见"};
+        static const std::array<std::string, 3> translations{
+            "Launch plan", "Check both directions", "See you tomorrow"};
+        if (path == L"/transcribe" && body.size() == 480044 && block < originals.size())
+            return SessionAi::Reply{true, originals[block++]};
+        if (path == L"/translate?en" && translation < translations.size() &&
+            body == "[小林] " + originals[translation])
+            return SessionAi::Reply{true, translations[translation++]};
+        return SessionAi::Reply{false, "Unexpected offline request"};
+    };
+}
+
+void PrepareCaptions(SessionAi& session) {
+    luma::client::media::pipeline::AudioFrame audio;
+    audio.sample_rate = 48000;
+    audio.channels = 1;
+    audio.format = luma::client::media::pipeline::AudioSampleFormat::S16;
+    audio.data.resize(480000, 0);
+    session.Enable(true);
+    Require(session.AutoTranslate("en"), "Offline translation unavailable");
+    for (int i = 0; i < 3; ++i) session.Submit("小林", audio);
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < until) {
+        auto cues = session.CaptionCues();
+        if (cues.size() == 3 && !cues.back().translated.empty()) {
+            session.Enable(false);
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    throw std::runtime_error("Offline caption processing timed out");
+}
+
+void Run(AiPanel::Context context, bool interactive, bool captions = false) {
+    AiPanel assistant(context, OfflineProvider());
+    if (captions) PrepareCaptions(assistant.session);
     const auto window = CreateWindowExW(0, L"LumaTranscriptHost",
         L"LumaLive  |  离线示例 · Offline sample", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, 960, 740, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
@@ -78,8 +118,11 @@ void Run(AiPanel::Context context, bool interactive) {
     const auto text = GetDlgItem(panel, 4);
     Require(text && GetDlgItem(panel, 54), "Missing transcript or navigation controls");
 
-    // Use only the local reading controls. Sample text never enters SessionAi or archives.
-    KillTimer(panel, 1);
+    // Keep the panel timer for asynchronous export completion in the caption demo.
+    if (!captions) {
+        KillTimer(panel, 1);
+        EnableWindow(GetDlgItem(panel, 56), FALSE);
+    }
     for (int id = 2; id < 51; ++id)
         if (auto item = GetDlgItem(panel, id); item && id != 4) EnableWindow(item, FALSE);
     SetDlgItemTextW(panel, 1, UiLabel(
@@ -101,11 +144,17 @@ void Run(AiPanel::Context context, bool interactive) {
         L"09:12   小林    明天上午同步进展。\r\n"
         L"09:13   Alex    Launch notes will include setup steps.\r\n"
         L"09:14   小林    今天的发布讨论到这里结束。";
-    ReplaceTranscriptText(text, sample.c_str());
+    if (captions) {
+        SetDlgItemTextW(panel, 1, UiLabel(
+            L"离线示例 · 三段合成字幕，未录音或联网。选“导出字幕”，确认保存位置后生成明文 WebVTT 文件。",
+            L"Offline sample with synthetic captions. No recording or network. Choose Export VTT to save a plain text file."));
+    } else {
+        ReplaceTranscriptText(text, sample.c_str());
+    }
     FollowTranscript(text);
     ShowWindow(window, interactive ? SW_SHOW : SW_SHOWNOACTIVATE);
     if (interactive) {
-        SetFocus(GetDlgItem(panel, 51));
+        SetFocus(GetDlgItem(panel, captions ? 56 : 51));
         Require(SetTimer(window, 1, 900000, nullptr) != 0, "Cannot set sample time limit");
         MSG msg{};
         while (IsWindow(window) && GetMessageW(&msg, nullptr, 0, 0) > 0) {
@@ -127,7 +176,8 @@ void Run(AiPanel::Context context, bool interactive) {
 }
 
 int wmain(int argc, wchar_t** argv) {
-    const bool demo = argc == 2 && std::wstring(argv[1]) == L"--sample";
+    const bool captions = argc == 2 && std::wstring(argv[1]) == L"--captions";
+    const bool demo = captions || (argc == 2 && std::wstring(argv[1]) == L"--sample");
     if (!demo && argc != 1) return 2;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     // EDIT and BUTTON are built into USER32. Register the common controls
@@ -147,7 +197,7 @@ int wmain(int argc, wchar_t** argv) {
         return 1;
     }
     try {
-        Run(AiPanel::Context::Call, demo);
+        Run(AiPanel::Context::Call, demo, captions);
         if (!demo) {
             Run(AiPanel::Context::Meeting, false);
             std::cout << "PASS: call and meeting search keys, wrap, append, latest, hide, captions off\n";
