@@ -156,6 +156,11 @@ add_executable(luma_transcript_view_tests tests/TranscriptViewTests.cpp)
 target_include_directories(luma_transcript_view_tests PRIVATE include)
 target_link_libraries(luma_transcript_view_tests PRIVATE user32 gdi32 comctl32)
 add_test(NAME luma_transcript_view_tests COMMAND luma_transcript_view_tests)
+add_executable(luma_transcript_panel_tests tests/TranscriptPanelTests.cpp)
+target_link_libraries(luma_transcript_panel_tests PRIVATE luma_studio_preview)
+target_compile_options(luma_transcript_panel_tests PRIVATE /utf-8)
+add_test(NAME luma_transcript_panel_tests COMMAND luma_transcript_panel_tests)
+set_tests_properties(luma_transcript_panel_tests PROPERTIES TIMEOUT 20)
 
 # Optional memory-error verification of reentrant native window destruction.
 # Explicit target only: normal client builds need no sanitizer runtime.
@@ -238,7 +243,7 @@ if(LUMA_PREVIEW_STANDALONE)
     luma_auth_server luma_email_provider_tests luma_sms_provider_tests
     luma_studio luma_signaling_server luma_meeting_ui_fixture luma_meeting_render_tests
     luma_session_ai_tests luma_session_ai_gateway_tests luma_caption_overlay_tests
-    luma_ui_locale_tests luma_ui_accessibility_tests luma_transcript_view_tests
+    luma_ui_locale_tests luma_ui_accessibility_tests luma_transcript_view_tests luma_transcript_panel_tests
     luma_ai_provider_settings_tests luma_session_archive_tests luma_session_archive_search_tests
     luma_ai_service_health_tests luma_local_ai_service_tests)
 endif()
