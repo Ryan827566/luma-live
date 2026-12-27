@@ -36,7 +36,7 @@ class PreviewCall {
     std::atomic<bool> localVideoEnabled_{false}, remoteVideoEnabled_{false};
     std::atomic<std::uint64_t> negotiation_{0}, receivedFrames_{0};
     std::uint64_t restartFrameBaseline_{0};
-    bool negotiating_{false}, awaitingAnswer_{false}, reconnectRequested_{false};
+    bool negotiating_{false}, awaitingAnswer_{false}, reconnectRequested_{false}, restarting_{false};
     webrtc::WebRtcNetworkStats stats_{};
     Clock::time_point lastStats_{};
     std::vector<std::string> participants_;
@@ -78,7 +78,7 @@ class PreviewCall {
         } catch (...) { return false; }
     }
     void Connected() {
-        state_ = CallState::Connected; reconnectRequested_ = false;
+        state_ = CallState::Connected; reconnectRequested_ = false; restarting_ = false;
         if (started_ == Clock::time_point{}) started_ = Clock::now();
         status_ = "Connected to " + remote_;
     }
@@ -90,7 +90,7 @@ class PreviewCall {
         rtc_.reset();
         pendingIce_.clear(); remoteSet_ = false; answerPending_ = false;
         negotiating_ = false; awaitingAnswer_ = false; reconnectRequested_ = false;
-        negotiation_ = 0; receivedFrames_ = 0; stats_ = {}; lastStats_ = {};
+        restarting_ = false; negotiation_ = 0; receivedFrames_ = 0; stats_ = {}; lastStats_ = {};
     }
     void End(const std::string& reason) {
         CloseMedia();
@@ -165,11 +165,19 @@ public:
             return SendVideoSource();
         return true;
     }
+    bool Recovering() const {
+        return state_ == CallState::Connecting && started_ != Clock::time_point{};
+    }
+    bool CanReconnect() const {
+        return rtc_ && started_ != Clock::time_point{} && !negotiating_ &&
+            !reconnectRequested_ && !restarting_ &&
+            (state_ == CallState::Connected || state_ == CallState::Connecting);
+    }
     bool Reconnect() {
         // Only a call that already connected may restart ICE. Pending invites
         // cannot use this path to bypass the other participant's consent.
-        if (!rtc_ || started_ == Clock::time_point{} || negotiating_ || reconnectRequested_ ||
-            (state_ != CallState::Connected && state_ != CallState::Connecting)) return false;
+        if (!CanReconnect()) return false;
+        restarting_ = true;
         state_ = CallState::Connecting; deadline_ = Clock::now() + timeout_;
         restartFrameBaseline_ = receivedFrames_.load();
         if (!caller_) {
@@ -272,6 +280,7 @@ public:
                         status_ = "Connection interrupted; attempting recovery";
                     } else if (e.text == "failed" && started_ != Clock::time_point{}) {
                         state_ = CallState::Connecting; deadline_ = Clock::now() + timeout_;
+                        restarting_ = false;
                         status_ = "Connection failed; reconnect or end the call";
                     } else if (e.text == "failed" || e.text == "closed" ||
                                e.text.find("error") != std::string::npos) Fail("Media connection failed: " + e.text);
@@ -371,6 +380,7 @@ public:
                     (state_ == CallState::Connecting || state_ == CallState::Connected) &&
                     Revision(m.value, revision) && revision > negotiation_) {
                     negotiation_ = revision; negotiating_ = true; reconnectRequested_ = false;
+                    restarting_ = started_ != Clock::time_point{};
                     restartFrameBaseline_ = receivedFrames_.load();
                     remoteSet_ = false; answerPending_ = true;
                     pendingIce_.erase(std::remove_if(pendingIce_.begin(), pendingIce_.end(),

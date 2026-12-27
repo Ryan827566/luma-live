@@ -1,6 +1,7 @@
 """Drive two owned, English Studio clients. Only exercise() joins a room."""
 from contextlib import contextmanager
 import re
+import time
 
 import test_account_lookup_ui as ui
 
@@ -8,7 +9,7 @@ import test_account_lookup_ui as ui
 CAMERA, MIC, SHARE = 101, 102, 124
 JOIN, HOST, ROOM, CALLS, ALIAS, PEERS = range(114, 120)
 DIAL, ACCEPT, DECLINE, END, RECONNECT = 120, 121, 122, 123, 125
-SETTINGS, ACCOUNT = 128, 129
+SETTINGS, ACCOUNT, QUALITY = 128, 129, 131
 PROFILE, USERNAME, PASSWORD = 2100, 2120, 2121
 PRIMARY, NOTICE, DETAIL, SECTION, CONTACTS, INVITE = 2160, 2163, 2164, 2165, 2181, 2183
 WM_COMMAND, CB_GETCOUNT, CB_GETCURSEL, CB_SETCURSEL = 0x111, 0x146, 0x147, 0x14E
@@ -195,9 +196,14 @@ def exercise(process_a, process_b, windows, stage):
         endpoint = a.read(HOST)
         assert b.read(HOST) == endpoint and re.fullmatch(r'127\.0\.0\.1:[0-9]{1,5}', endpoint)
         assert 0 < int(endpoint.rsplit(':', 1)[1]) <= 65535
+        room = a.read(ROOM)
+
+        def no_quality():
+            assert all(not client.visible(QUALITY) and not client.read(QUALITY) for client in (a, b))
 
         def wait_ready():
             ui.wait(lambda: a.ready(alias_b) and b.ready(alias_a))
+            no_quality()
             a.no_capture()
             b.no_capture()
 
@@ -205,10 +211,29 @@ def exercise(process_a, process_b, windows, stage):
             caller.click(DIAL, 'Start call')
             ui.wait(lambda: caller.buttons(END) and caller.read(END) == 'Cancel call'
                     and receiver.buttons(ACCEPT, DECLINE) and receiver.read(CALLS) == 'Incoming call')
+            no_quality()
             caller.no_capture()
             receiver.no_capture()
 
+        def check_connected():
+            # Allow a stats poll on a capture-free call. Either measurement can
+            # independently be unavailable. The native test checks actual media.
+            ui.wait(lambda: all(client.buttons(END, RECONNECT) and client.read(END) == 'End call'
+                                and client.visible(QUALITY) and client.read(QUALITY) != 'Reconnecting'
+                                for client in (a, b)), timeout=30)
+            time.sleep(1.2)
+            for client, own, peer in ((a, alias_a, alias_b), (b, alias_b, alias_a)):
+                assert client.buttons(END, RECONNECT) and client.visible(QUALITY)
+                label = re.fullmatch(r'RTT (?:--|[0-9]+ ms)   Loss (?:--|([0-9]+\.[0-9])%)',
+                                     client.read(QUALITY))
+                assert label and (label[1] is None or 0 <= float(label[1]) <= 100)
+                assert client.read(HOST) == endpoint and client.read(ROOM) == room
+                assert client.read(ALIAS) == own and client.read(PEERS) == peer
+                assert not any(client.enabled(i) for i in (HOST, ROOM, ALIAS, PEERS))
+                client.no_capture()
+
         stage('join_contact_room')
+        no_quality()
         a.click(JOIN, 'Join room')
         ui.wait(lambda: a.read(JOIN) == 'Leave room' and a.buttons())
         b.click(JOIN, 'Join room')
@@ -222,21 +247,28 @@ def exercise(process_a, process_b, windows, stage):
         ring(b, a)
         stage('accept_return_call')
         a.click(ACCEPT, 'Accept')
-        # Reconnect is disabled during the initial handshake. Recovery can only
-        # enable it after a prior connection. This does not assert media delivery.
-        ui.wait(lambda: all(client.buttons(END, RECONNECT) and client.read(END) == 'End call'
-                            for client in (a, b)), timeout=30)
-        a.no_capture()
-        b.no_capture()
+        check_connected()
+        stage('connected_quality')
+        for initiator, side in ((a, 'callee'), (b, 'caller')):
+            stage('reconnect_from_' + side)
+            initiator.click(RECONNECT, 'Reconnect')
+            # Read these immediately, before another UI timer can complete ICE.
+            assert initiator.read(QUALITY) == 'Reconnecting' and not initiator.enabled(RECONNECT)
+            assert initiator.visible(QUALITY) and initiator.enabled(END)
+            stage('reconnecting_' + side)
+            check_connected()
+            stage('quality_restored_' + side)
         stage('hang_up_return_call')
         b.click(END, 'End call')
         wait_ready()
+        stage('quality_cleared_after_hangup')
         stage('leave_contact_room')
         a.click(JOIN, 'Leave room')
         ui.wait(lambda: a.offline() and b.buttons() and ui.message(b.control(PEERS), CB_GETCOUNT) == 0)
         b.click(JOIN, 'Leave room')
         ui.wait(lambda: a.offline() and b.offline())
         assert a.read(HOST) == b.read(HOST) == endpoint
+        no_quality()
         a.no_capture()
         b.no_capture()
         stage('pair_left_room')

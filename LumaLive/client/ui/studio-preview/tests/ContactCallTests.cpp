@@ -45,6 +45,18 @@ struct Received {
     bool Enough() const { return matchingVideo>=16&&audible>=26; }
 };
 
+bool EmptyStats(const PreviewCall& call) {
+    const auto& s=call.NetworkStats();
+    return !s.report_ready&&!s.inbound_ready&&!s.rtt_ready&&!s.jitter_ready&&
+           s.packets_received==0&&s.packets_lost==0&&s.packet_loss_percent==0&&
+           s.jitter_ms==0&&s.round_trip_time_ms==0&&s.selected_candidate_pair_id.empty();
+}
+
+bool HasInbound(const PreviewCall& call) {
+    const auto& s=call.NetworkStats();
+    return s.report_ready&&s.inbound_ready&&s.packets_received>0;
+}
+
 WebRtcCallbacks Receive(std::shared_ptr<Received> received,bool expectBrightTop) {
     WebRtcCallbacks cb;
     cb.on_remote_video=[received,expectBrightTop](const VideoFrame& frame){
@@ -153,11 +165,16 @@ void Run() {
     };
     auto ready=[&]{return a.State()==CallState::Ready&&b.State()==CallState::Ready;};
     auto identified=[&]{return a.Remote()==x.other_alias&&b.Remote()==y.other_alias;};
+    auto reconnectBlocked=[&]{
+        return !a.CanReconnect()&&!b.CanReconnect()&&!a.Reconnect()&&!b.Reconnect();
+    };
     until([&]{return ready()&&paired()&&other.State()==CallState::Ready&&other.Participants().size()==2;},
           "contact discovery timeout");
+    Check(reconnectBlocked(),"reconnect enabled before dialing");
     Check(!a.Call("observer")&&other.Call(x.own_alias),"unexpected target selectable");
     Check(b.Call(y.other_alias),"contact dial");
     until([&]{return a.State()==CallState::Incoming;},"first invitation timeout");
+    Check(reconnectBlocked(),"reconnect enabled for a pending invite");
     Check(identified()&&a.Reject(),"incoming call from wrong participant");
     until(ready,"rejection timeout");
     Check(paired()&&a.Remote().empty()&&b.Remote().empty(),"contact state after rejection");
@@ -167,24 +184,67 @@ void Run() {
     Check(a.Call(x.other_alias),"reverse dial");
     until([&]{return b.State()==CallState::Incoming;},"reverse invitation timeout");
     Check(a.State()==CallState::Outgoing&&identified(),"reverse invitation identity");
+    Check(reconnectBlocked(),"reconnect enabled before consent");
     Check(b.Accept(),"reverse answer");
+    Check(b.State()==CallState::Connecting&&reconnectBlocked(),"reconnect enabled before first connection");
     // Independent tones avoid treating the remote source as local echo.
     TestSource fromA(true,440.),fromB(false,733.);
     int tick=0;
-    until([&]{
+    std::int64_t durationA=0,durationB=0;
+    auto pump=[&]{
         Check(identified()&&paired(),"contact identity changed during call");
         Check(other.State()==CallState::Ready&&other.Remote().empty()&&
-              other.Participants().size()==2&&*leaks==0,"observer joined or received media");
+              other.Participants().size()==2&&!other.CanReconnect()&&EmptyStats(other)&&*leaks==0,
+              "observer joined or received media");
+        Check(a.DurationSeconds()>=durationA&&b.DurationSeconds()>=durationB,"call duration reset");
+        durationA=a.DurationSeconds();durationB=b.DurationSeconds();
         fromA.Send(a,tick);fromB.Send(b,tick);++tick;
-        return a.State()==CallState::Connected&&b.State()==CallState::Connected&&
-               a.DurationSeconds()>=1&&b.DurationSeconds()>=1&&atA->Enough()&&atB->Enough();
-    },"bidirectional decoded media timeout",15s);
+    };
+    auto connected=[&]{return a.State()==CallState::Connected&&b.State()==CallState::Connected;};
+    until([&]{
+        pump();
+        return connected()&&durationA>=1&&durationB>=1&&atA->Enough()&&atB->Enough()&&
+               HasInbound(a)&&HasInbound(b);
+    },"bidirectional decoded media or inbound stats timeout",15s);
     Check(a.RemoteVideoSource()=="camera"&&b.RemoteVideoSource()=="camera","remote sources missing");
+    for(auto* initiator:{&a,&b}){
+        Check(a.CanReconnect()&&b.CanReconnect(),"connected contact cannot restart ICE");
+        Check(initiator->Reconnect(),"contact ICE restart failed");
+        Check(initiator->State()==CallState::Connecting&&!initiator->CanReconnect()&&
+              !initiator->Reconnect(),"duplicate ICE restart accepted");
+        auto& peer=initiator==&a?b:a;
+        bool peerNegotiated=false;
+        until([&]{
+            pump();
+            if(peer.State()==CallState::Connecting&&!peer.CanReconnect())peerNegotiated=true;
+            return peerNegotiated&&connected();
+        },"contact ICE negotiation timeout",8s);
+        Check(a.CanReconnect()&&b.CanReconnect(),"restart did not restore reconnect controls");
+
+        // Snapshot only after both controllers reconnect. Frames received during
+        // negotiation cannot satisfy the subsequent media and packet checks.
+        const int videoA=atA->matchingVideo.load(),videoB=atB->matchingVideo.load();
+        const int audioA=atA->audible.load(),audioB=atB->audible.load();
+        const auto packetsA=a.NetworkStats().packets_received,packetsB=b.NetworkStats().packets_received;
+        until([&]{
+            pump();
+            return connected()&&atA->matchingVideo>=videoA+8&&atB->matchingVideo>=videoB+8&&
+                   atA->audible>=audioA+12&&atB->audible>=audioB+12&&HasInbound(a)&&HasInbound(b)&&
+                   a.NetworkStats().packets_received>packetsA&&b.NetworkStats().packets_received>packetsB;
+        },"media or received packet counts stalled after ICE restart",5s);
+        Check(a.RemoteVideoSource()=="camera"&&b.RemoteVideoSource()=="camera","restart lost video source");
+        std::cout<<"ICE restart by "<<(initiator==&a?"caller":"callee")
+                 <<", new matched video A/B="<<atA->matchingVideo-videoA<<'/'<<atB->matchingVideo-videoB
+                 <<", non-silent audio A/B="<<atA->audible-audioA<<'/'<<atB->audible-audioB
+                 <<", received packets A/B="<<a.NetworkStats().packets_received-packetsA<<'/'
+                 <<b.NetworkStats().packets_received-packetsB<<'\n';
+    }
     Check(a.Hangup(),"hangup");
     until(ready,"hangup timeout");
+    Check(reconnectBlocked()&&EmptyStats(a)&&EmptyStats(b),"hangup retained reconnect or network stats");
     Check(paired()&&a.Remote().empty()&&b.Remote().empty()&&a.DurationSeconds()==0&&b.DurationSeconds()==0&&
           a.RemoteVideoSource()=="off"&&b.RemoteVideoSource()=="off","contact state after hangup");
-    Check(other.State()==CallState::Ready&&other.Remote().empty(),"observer state after hangup");
+    Check(other.State()==CallState::Ready&&other.Remote().empty()&&EmptyStats(other),"observer state after hangup");
     a.Stop();b.Stop();other.Stop();
     Check(*leaks==0,"media reached third participant");
     Check(atA->wrongVideo==0&&atB->wrongVideo==0,"unexpected video source");
@@ -205,7 +265,7 @@ int main() {
     _putenv_s("LUMALIVE_SMS_PROVIDER","development");
     if(FAILED(CoInitializeEx(nullptr,COINIT_MULTITHREADED)))return 1;
     int result=0;
-    try {Run();std::cout<<"PASS: same-name contacts, rejection, reverse call, bidirectional media, observer isolation and hangup\n";}
+    try {Run();std::cout<<"PASS: same-name contacts, rejection, reverse call, bidirectional media, both ICE restarts, inbound stats, observer isolation and hangup\n";}
     catch(const TestFailure& e){std::cerr<<"FAIL: "<<e.what()<<'\n';result=1;}
     catch(...){std::cerr<<"FAIL: unexpected contact call exception\n";result=1;}
     CoUninitialize();

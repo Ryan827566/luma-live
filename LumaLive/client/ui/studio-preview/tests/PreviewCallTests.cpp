@@ -1,4 +1,6 @@
 #include "PreviewCall.hpp"
+#include "CallNetworkLabel.hpp"
+#include <limits>
 #include "PreviewMedia.hpp"
 #include "TcpSignalingServer.hpp"
 #include <chrono>
@@ -39,7 +41,30 @@ int main() {
         const auto port = server.StartLoopback();
         Require(port != 0, "No loopback signaling port");
         Require(server.StartLoopback() == 0, "An active listener was replaced");
+        luma::client::webrtc::WebRtcNetworkStats stats;
+        stats.rtt_ready = stats.inbound_ready = true;
+        stats.selected_candidate_pair_id = "never show candidate IDs";
+        Require(CallNetworkLabel(stats, false) == L"RTT --   Loss --", "No stats report");
+        stats.report_ready = true;
+        stats.round_trip_time_ms = 22.8;
+        Require(CallNetworkLabel(stats, false) == L"RTT 23 ms   Loss 0.0%", "Valid zero loss");
+        stats.packet_loss_percent = 2.36;
+        Require(CallNetworkLabel(stats, true) == L"RTT 23 \u6beb\u79d2   \u7d2f\u8ba1\u4e22\u5305 2.4%", "Chinese stats");
+        stats.rtt_ready = false;
+        Require(CallNetworkLabel(stats, false) == L"RTT --   Loss 2.4%", "Missing RTT");
+        stats.rtt_ready = true;
+        stats.inbound_ready = false;
+        Require(CallNetworkLabel(stats, false) == L"RTT 23 ms   Loss --", "Missing inbound stats");
+        stats.inbound_ready = true;
+        stats.round_trip_time_ms = std::numeric_limits<double>::infinity();
+        stats.packet_loss_percent = 100.1;
+        Require(CallNetworkLabel(stats, false) == L"RTT --   Loss --", "Invalid stats");
+        stats.round_trip_time_ms = -1;
+        stats.packet_loss_percent = std::numeric_limits<double>::quiet_NaN();
+        Require(CallNetworkLabel(stats, false) == L"RTT --   Loss --", "Negative and NaN stats");
+
         PreviewCall a, b, observer;
+        Require(!a.CanReconnect() && !a.Recovering(), "Offline recovery enabled");
         std::atomic<int> av{0}, bv{0}, aa{0}, ba{0}, loudA{0}, loudB{0}, leaked{0};
         luma::client::webrtc::WebRtcCallbacks ca, cb, co;
         ca.on_remote_video = [&](auto f) { if (ToBgra(f)) ++av; };

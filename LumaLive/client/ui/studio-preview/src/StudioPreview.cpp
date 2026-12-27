@@ -6,6 +6,7 @@
 #include "PreviewMedia.hpp"
 #include "AudioOutput.hpp"
 #include "PreviewCall.hpp"
+#include "CallNetworkLabel.hpp"
 #include "AiPanel.hpp"
 #include "AccountPanel.hpp"
 #include "NetworkSettingsDialog.hpp"
@@ -30,7 +31,7 @@ namespace luma::client::ui::preview {
 namespace {
 using Microsoft::WRL::ComPtr;
 constexpr COLORREF Bg=UiTheme::Background, Panel=UiTheme::Surface, Border=UiTheme::Border, Ink=UiTheme::Text, Muted=UiTheme::Muted, Mint=UiTheme::Accent;
-enum Id {Open=100,Camera,Microphone,Monitor,Volume,TestSound,Refresh,CameraList,MicList,Pause,Stop,FileMode,CameraMode,FullScreen,Join,Host,Room,RemoteMode,Identity,Peers,Dial,AcceptCall,RejectCall,EndCall,ShareScreen,Reconnect,Meeting,Ai,Advanced,Account,NetworkSettings};
+enum Id {Open=100,Camera,Microphone,Monitor,Volume,TestSound,Refresh,CameraList,MicList,Pause,Stop,FileMode,CameraMode,FullScreen,Join,Host,Room,RemoteMode,Identity,Peers,Dial,AcceptCall,RejectCall,EndCall,ShareScreen,Reconnect,Meeting,Ai,Advanced,Account,NetworkSettings,CallNetwork=131};
 std::wstring Wide(const std::string& s){int n=MultiByteToWideChar(CP_UTF8,0,s.data(),static_cast<int>(s.size()),nullptr,0);std::wstring out(n,L' ');MultiByteToWideChar(CP_UTF8,0,s.data(),static_cast<int>(s.size()),out.data(),n);return out;}
 std::wstring CallMessage(const std::string& value){return LocalizedCallMessage(value);}
 
@@ -60,6 +61,10 @@ class StudioWindow {
     HICON brandIcon_{},smallIcon_{},largeIcon_{};
     HFONT body_{},small_{},title_{},brand_{};HBRUSH panelBrush_{CreateSolidBrush(Panel)};
     std::array<HWND,33> controls_{};
+    static constexpr int NetworkWidth=250;
+    std::wstring shownNetwork_;
+    ULONGLONG networkTick_{};
+    bool shownRecovery_{};
     std::unique_ptr<media::IDeviceCaptureService> capture_;
     media::CaptureDeviceList cameras_,microphones_;
     media::ScreenCaptureService screen_;
@@ -102,7 +107,7 @@ class StudioWindow {
     int ConnectY()const{return CompactHeight()?(connectionSettings_?328:272):(connectionSettings_?402:342);}
 
     void Place(int id,int x,int y,int w,int h){MoveWindow(Control(id),S(x),S(y),S(w),S(h),TRUE);}
-    HWND Make(int id,const wchar_t* cls,const wchar_t* label,DWORD style){if(lstrcmpW(cls,L"COMBOBOX")==0)style|=CBS_OWNERDRAWFIXED|CBS_HASSTRINGS;auto h=CreateWindowExW(0,cls,label,WS_CHILD|WS_VISIBLE|WS_TABSTOP|style,0,0,1,1,window_,reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),instance_,nullptr);controls_[id-100]=h;if(lstrcmpW(cls,L"EDIT")==0)UiTheme::InstallEdit(h);SendMessageW(h,WM_SETFONT,reinterpret_cast<WPARAM>(body_),TRUE);return h;}
+    HWND Make(int id,const wchar_t* cls,const wchar_t* label,DWORD style){if(lstrcmpW(cls,L"COMBOBOX")==0)style|=CBS_OWNERDRAWFIXED|CBS_HASSTRINGS;auto h=CreateWindowExW(0,cls,label,WS_CHILD|(id==CallNetwork?0:WS_VISIBLE|WS_TABSTOP)|style,0,0,1,1,window_,reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),instance_,nullptr);controls_[id-100]=h;if(lstrcmpW(cls,L"EDIT")==0)UiTheme::InstallEdit(h);SendMessageW(h,WM_SETFONT,reinterpret_cast<WPARAM>(id==CallNetwork?small_:body_),TRUE);return h;}
     void Button(int id,const wchar_t* label){UiTheme::InstallHover(Make(id,L"BUTTON",label,BS_OWNERDRAW));}
     void UpdateIcons(){
         auto load=[&](int px){return static_cast<HICON>(LoadImageW(instance_,MAKEINTRESOURCEW(101),IMAGE_ICON,px,px,LR_DEFAULTCOLOR));};
@@ -110,7 +115,7 @@ class StudioWindow {
         if(window_){SendMessageW(window_,WM_SETICON,ICON_SMALL,reinterpret_cast<LPARAM>(smallHandle));SendMessageW(window_,WM_SETICON,ICON_BIG,reinterpret_cast<LPARAM>(largeHandle));}
         for(auto icon:{brandIcon_,smallIcon_,largeIcon_})if(icon)DestroyIcon(icon);brandIcon_=brand;smallIcon_=smallHandle;largeIcon_=largeHandle;
     }
-    void Fonts(){UpdateIcons();for(auto f:{body_,small_,title_,brand_})if(f)DeleteObject(f);auto make=[&](int size,int weight){return CreateFontW(-S(size),0,0,0,weight,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,ChineseUi()?L"Microsoft YaHei UI":L"Segoe UI");};body_=make(14,400);small_=make(12,400);title_=make(22,600);brand_=make(23,700);for(auto c:controls_)if(c)SendMessageW(c,WM_SETFONT,reinterpret_cast<WPARAM>(body_),TRUE);}
+    void Fonts(){UpdateIcons();for(auto f:{body_,small_,title_,brand_})if(f)DeleteObject(f);auto make=[&](int size,int weight){return CreateFontW(-S(size),0,0,0,weight,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,ChineseUi()?L"Microsoft YaHei UI":L"Segoe UI");};body_=make(14,400);small_=make(12,400);title_=make(22,600);brand_=make(23,700);for(auto c:controls_)if(c)SendMessageW(c,WM_SETFONT,reinterpret_cast<WPARAM>(c==Control(CallNetwork)?small_:body_),TRUE);}
     RECT R(int x,int y,int w,int h)const{return {S(x),S(y),S(x+w),S(y+h)};}
     void Label(HDC dc,const std::wstring& s,int x,int y,int w,int h,HFONT f,COLORREF c=Ink,UINT flags=DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS){Text(dc,s,R(x,y,w,h),f,c,flags);}
     void CloseFile(){if(playback_)playback_->closing=true;if(player_){player_->Shutdown();player_.Reset();}playback_.reset();paused_=false;}
@@ -171,10 +176,44 @@ class StudioWindow {
         audio_.Close();status_=audio_.Push(f)?UiLabel(L"已播放 440 Hz 测试音 · 请确认当前系统输出设备",L"Test tone played. Check your selected speakers."):UiLabel(L"音频输出失败 · 请检查 Windows 声音设置",L"Audio output failed. Check sound settings.");InvalidateRect(window_,nullptr,FALSE);
     }
     AiPanel& ActiveAssistant(){return meetingAiContext_&&meetingPage_?meetingPage_->Assistant():ai_;}
+    void SyncCallNetwork(){
+        const bool canReconnect=call_.CanReconnect();
+        if(bool(IsWindowEnabled(Control(Reconnect)))!=canReconnect)
+            EnableWindow(Control(Reconnect),canReconnect);
+
+        const bool recovering=call_.Recovering();
+        const bool show=workspaceReady_&&!fullscreen_&&!accountView_&&!aiView_&&!meetingView_&&
+            (call_.State()==CallState::Connected||recovering);
+        const bool visible=!shownNetwork_.empty();
+        if(!show&&!visible)return;
+        std::wstring next;
+        if(show){
+            // Match the stats polling interval, but reflect state changes synchronously.
+            const auto now=GetTickCount64();
+            if(visible&&recovering==shownRecovery_&&(recovering||now-networkTick_<1000))return;
+            networkTick_=now;
+            shownRecovery_=recovering;
+            next=recovering?UiLabel(L"正在恢复连接",L"Reconnecting"):CallNetworkLabel(call_.NetworkStats(),ChineseUi());
+        }
+        if(next==shownNetwork_)return;
+        shownNetwork_=next;
+        const auto label=Control(CallNetwork);
+        SetWindowTextW(label,next.c_str());
+        const std::wstring name=show&&!recovering?
+            std::wstring(UiLabel(L"往返延迟和累计丢包率，",L"Round-trip time and cumulative packet loss rate, "))+next:next;
+        SetAccessibleName(label,name.c_str());
+        if(show!=visible){
+            ShowWindow(label,show?SW_SHOWNA:SW_HIDE);
+            RECT bar=R(left_,height_-38,width_-left_,38);
+            InvalidateRect(window_,&bar,FALSE);
+        }
+    }
     void Layout(){
         if(!uiReady_)return;
         if(customChrome_)chrome_.Layout(dpi_,fullscreen_);
         RECT rc;GetClientRect(window_,&rc);width_=MulDiv(rc.right,96,dpi_);height_=MulDiv(rc.bottom,96,dpi_);left_=width_<1280?176:224;right_=width_<1280?248:280;
+        Place(CallNetwork,width_-16-NetworkWidth,height_-36,NetworkWidth,32);
+        SyncCallNetwork();
         if(!workspaceReady_){
             for(auto h:controls_)if(h)ShowWindow(h,SW_HIDE);
             ShowWindow(surface_,SW_HIDE);ShowWindow(remoteSurface_,SW_HIDE);
@@ -188,7 +227,7 @@ class StudioWindow {
         if(!accountView_)account_.Hide();
         if(fullscreen_&&meetingView_&&meetingPage_){MoveWindow(meetingPage_->Handle(),0,0,rc.right,rc.bottom,TRUE);ShowWindow(surface_,SW_HIDE);ShowWindow(remoteSurface_,SW_HIDE);for(auto c:controls_)if(c)ShowWindow(c,SW_HIDE);return;}
         if(fullscreen_&&!aiView_&&!accountView_){MoveWindow(surface_,0,0,rc.right,rc.bottom,TRUE);ShowWindow(remoteSurface_,SW_HIDE);for(auto c:controls_)if(c)ShowWindow(c,SW_HIDE);return;}
-        ShowWindow(remoteSurface_,SW_SHOW);for(auto c:controls_)if(c)ShowWindow(c,SW_SHOW);ShowWindow(Control(RemoteMode),SW_SHOW);
+        ShowWindow(remoteSurface_,SW_SHOW);for(auto c:controls_)if(c&&c!=Control(CallNetwork))ShowWindow(c,SW_SHOW);ShowWindow(Control(RemoteMode),SW_SHOW);
         Place(RemoteMode,8,96,left_-16,38);Place(Meeting,8,138,left_-16,38);Place(Ai,8,180,left_-16,38);Place(Account,8,height_-72,left_-16,38);
         if(aiView_||meetingView_||accountView_){
             for(int id=Open;id<=NetworkSettings;++id)if(id!=RemoteMode&&id!=Meeting&&id!=Ai&&id!=Account)ShowWindow(Control(id),SW_HIDE);
@@ -222,6 +261,7 @@ class StudioWindow {
         if(player_&&!cameraView_)player_->UpdateVideo();InvalidateRect(window_,nullptr,FALSE);
     }
     const wchar_t* CallStateLabel()const{
+        if(call_.Recovering())return UiLabel(L"正在恢复连接",L"Reconnecting");
         switch(call_.State()){
         case CallState::Joining:return UiLabel(L"正在加入",L"Joining room");
         case CallState::Ready:
@@ -297,7 +337,9 @@ class StudioWindow {
         const auto state=CallStateLabel();
         Label(dc,state,rx,CompactHeight()?connectY+244:(connectionSettings_?672:620),right_-32,CompactHeight()?20:26,body_,call_.State()==CallState::Incoming?RGB(255,187,80):(call_.State()==CallState::Offline||call_.State()==CallState::Ready?Muted:Mint));
         if(!call_.Remote().empty())Label(dc,Wide(call_.Remote())+L"   "+std::to_wstring(call_.DurationSeconds())+UiLabel(L" 秒",L" s"),rx,CompactHeight()?connectY+266:(connectionSettings_?704:650),right_-32,24,small_,Muted);
-        Fill(dc,R(left_,height_-38,width_-left_,38),Bg);Fill(dc,R(left_,height_-39,width_-left_,1),Border);Label(dc,status_,x,height_-36,width_-x-16,32,small_,Muted);
+        Fill(dc,R(left_,height_-38,width_-left_,38),Bg);Fill(dc,R(left_,height_-39,width_-left_,1),Border);
+        const int reserve=shownNetwork_.empty()?0:NetworkWidth+12;
+        Label(dc,status_,x,height_-36,width_-x-16-reserve,32,small_,Muted);
     }
     // Render only this application's own drawing and controls, without capturing the desktop.
     bool RenderCheck(const std::filesystem::path& path){
@@ -434,7 +476,12 @@ class StudioWindow {
             }else status_=UiLabel(L"无法加入房间 · 请先启动信令服务器，并检查地址及端口",L"Unable to join. Check that the server is running and the address is correct.");
             break;
         }
-        case Reconnect:call_.Reconnect();status_=CallMessage(call_.LastStatus());break;
+        case Reconnect:
+            if(call_.CanReconnect()){
+                call_.Reconnect();
+                status_=CallMessage(call_.LastStatus());
+            }
+            break;
         case Dial:{auto index=SendMessageW(Control(Peers),CB_GETCURSEL,0,0);if(index>=0&&size_t(index)<shownPeers_.size())call_.Call(shownPeers_[index]);status_=CallMessage(call_.LastStatus());break;}
         case AcceptCall:call_.Accept();status_=CallMessage(call_.LastStatus());break;
         case RejectCall:call_.Reject();status_=CallMessage(call_.LastStatus());break;
@@ -455,6 +502,7 @@ class StudioWindow {
         case FullScreen:Fullscreen();break;
         }
         SyncEndButton();
+        SyncCallNetwork();
         InvalidateRect(window_,nullptr,FALSE);InvalidateRect(surface_,nullptr,FALSE);for(int i:{CameraMode,FileMode,RemoteMode})InvalidateRect(Control(i),nullptr,TRUE);
     }
     RECT WorkArea()const{MONITORINFO info{sizeof(info)};GetMonitorInfoW(MonitorFromWindow(window_,MONITOR_DEFAULTTONEAREST),&info);return info.rcWork;}
@@ -532,7 +580,14 @@ class StudioWindow {
         case WM_PAINT:{PAINTSTRUCT ps;auto dc=BeginPaint(window_,&ps);RECT r;GetClientRect(window_,&r);auto mem=CreateCompatibleDC(dc);auto bmp=CreateCompatibleBitmap(dc,std::max(1L,r.right),std::max(1L,r.bottom));auto old=SelectObject(mem,bmp);Paint(mem);BitBlt(dc,0,0,r.right,r.bottom,mem,0,0,SRCCOPY);SelectObject(mem,old);DeleteObject(bmp);DeleteDC(mem);EndPaint(window_,&ps);return 0;}
         case WM_MEASUREITEM:{auto d=reinterpret_cast<MEASUREITEMSTRUCT*>(lp);if(d->CtlType==ODT_COMBOBOX){d->itemHeight=S(30);return TRUE;}break;}
         case WM_DRAWITEM:if(!customChrome_||!chrome_.Draw(*reinterpret_cast<DRAWITEMSTRUCT*>(lp)))DrawButton(*reinterpret_cast<DRAWITEMSTRUCT*>(lp));return TRUE;
-        case WM_CTLCOLORLISTBOX:case WM_CTLCOLOREDIT:case WM_CTLCOLORSTATIC:SetTextColor(reinterpret_cast<HDC>(wp),Ink);SetBkColor(reinterpret_cast<HDC>(wp),Panel);return reinterpret_cast<LRESULT>(panelBrush_);
+        case WM_CTLCOLORSTATIC:
+            if(reinterpret_cast<HWND>(lp)==Control(CallNetwork)){
+                const auto dc=reinterpret_cast<HDC>(wp);
+                SetTextColor(dc,Muted);SetBkColor(dc,Bg);SetDCBrushColor(dc,Bg);
+                return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
+            }
+            [[fallthrough]];
+        case WM_CTLCOLORLISTBOX:case WM_CTLCOLOREDIT:SetTextColor(reinterpret_cast<HDC>(wp),Ink);SetBkColor(reinterpret_cast<HDC>(wp),Panel);return reinterpret_cast<LRESULT>(panelBrush_);
         case WM_NOTIFY:{auto n=reinterpret_cast<NMHDR*>(lp);if(n->hwndFrom==Control(Volume)&&n->code==NM_CUSTOMDRAW)return UiTheme::DrawTrackbar(*reinterpret_cast<NMCUSTOMDRAW*>(lp));break;}
         case WM_COMMAND:
             if(HIWORD(wp)==EN_CHANGE&&!call_.Active()&&(LOWORD(wp)==Room||LOWORD(wp)==Identity))
@@ -564,7 +619,7 @@ class StudioWindow {
             EnableWindow(Control(AcceptCall),cs==CallState::Incoming);
             EnableWindow(Control(RejectCall),cs==CallState::Incoming);
             SyncEndButton();
-            EnableWindow(Control(Reconnect),cs==CallState::Connected||(cs==CallState::Connecting&&call_.DurationSeconds()>0));
+            SyncCallNetwork();
             if(call_.RemoteVideoSource()=="off")remoteVideo_.Clear();
             const auto screenError=screen_.LastError();if(!screen_.IsCapturing()&&!screenError.empty()&&screenError!=reportedScreenError_){reportedScreenError_=screenError;call_.SetVideoSource("off");video_.Clear();SetWindowTextW(Control(ShareScreen),UiLabel(L"共享主屏幕",L"Share screen"));OutputDebugStringW((L"LumaLive screen capture: "+Wide(screenError)+L"\n").c_str());status_=UiLabel(L"屏幕共享已中断，请检查显示器连接后重新开启",L"Screen sharing stopped. Check the display connection and start sharing again.");}
             EnableWindow(Control(Identity),!call_.Active());EnableWindow(Control(Host),!call_.Active());EnableWindow(Control(Room),!call_.Active());SetWindowTextW(Control(Join),call_.Active()?UiLabel(L"离开房间",L"Leave room"):UiLabel(L"加入 / 重新连接",L"Join room"));
@@ -603,6 +658,7 @@ public:
         Button(NetworkSettings,L"STUN / TURN");SetAccessibleName(Control(NetworkSettings),UiLabel(L"通话与会议网络设置",L"Call and meeting network settings"));Button(Account,UiLabel(L"账户",L"Account"));Button(Advanced,UiLabel(L"连接设置",L"Connection settings"));Button(Ai,UiLabel(L"AI \u52a9\u624b",L"AI assistant"));Button(Meeting,UiLabel(L"\u89c6\u9891\u4f1a\u8bae",L"Meetings"));Button(Open,UiLabel(L"打开媒体文件",L"Open media"));Button(CameraMode,UiLabel(L"摄像头",L"Camera"));Button(FileMode,UiLabel(L"媒体文件",L"Media"));Button(Camera,UiLabel(L"开启摄像头",L"Start camera"));Button(Refresh,UiLabel(L"刷新设备",L"Refresh"));Button(Microphone,UiLabel(L"开启麦克风",L"Start microphone"));Button(Monitor,UiLabel(L"监听：关闭",L"Monitoring off"));Button(TestSound,UiLabel(L"测试扬声器",L"Test speakers"));Button(Pause,UiLabel(L"暂停",L"Pause"));Button(Stop,UiLabel(L"停止播放",L"Stop playback"));Button(FullScreen,UiLabel(L"全屏预览",L"Fullscreen"));
         Button(RemoteMode,UiLabel(L"\u5b9e\u65f6\u8fde\u7ebf",L"Video calls"));Button(Join,UiLabel(L"加入房间",L"Join room"));Make(Host,L"EDIT",L"127.0.0.1:9000",WS_BORDER|ES_AUTOHSCROLL);Make(Room,L"EDIT",L"luma-demo",WS_BORDER|ES_AUTOHSCROLL);
         Make(Identity,L"EDIT",(L"studio-"+std::to_wstring(GetCurrentProcessId())).c_str(),WS_BORDER|ES_AUTOHSCROLL);Make(Peers,L"COMBOBOX",UiLabel(L"通话对象",L"Participant"),CBS_DROPDOWNLIST|WS_VSCROLL);Button(ShareScreen,UiLabel(L"共享主屏幕",L"Share screen"));Button(Dial,UiLabel(L"发起视频通话",L"Start call"));Button(AcceptCall,UiLabel(L"接听",L"Accept"));Button(RejectCall,UiLabel(L"拒绝",L"Decline"));Button(EndCall,UiLabel(L"结束通话",L"End call"));Button(Reconnect,UiLabel(L"重新连接",L"Reconnect"));for(int id:{Dial,AcceptCall,RejectCall,EndCall,Reconnect})EnableWindow(Control(id),FALSE);
+        Make(CallNetwork,L"STATIC",L"",SS_RIGHT|SS_CENTERIMAGE|SS_NOPREFIX|SS_ENDELLIPSIS);
         Make(CameraList,L"COMBOBOX",UiLabel(L"摄像头",L"Camera"),CBS_DROPDOWNLIST|WS_VSCROLL);Make(MicList,L"COMBOBOX",UiLabel(L"麦克风",L"Microphone"),CBS_DROPDOWNLIST|WS_VSCROLL);for(int id:{Peers,CameraList,MicList})UiTheme::InstallCombo(Control(id));Make(Volume,TRACKBAR_CLASSW,UiLabel(L"输出音量",L"Output volume"),TBS_HORZ|TBS_NOTICKS);SendMessageW(Control(Volume),TBM_SETRANGE,TRUE,MAKELPARAM(0,100));SendMessageW(Control(Volume),TBM_SETPOS,TRUE,volume_);EnableWindow(Control(Monitor),FALSE);
         // Native dialog traversal follows child Z order: sidebar, media, devices, then connection.
         for(int id:{RemoteMode,Meeting,Ai,Account,Open,CameraMode,FileMode,Pause,Stop,FullScreen,CameraList,Camera,Refresh,MicList,Microphone,ShareScreen,Monitor,Volume,TestSound,Identity,Room,Advanced,NetworkSettings,Host,Join,Peers,Dial,AcceptCall,RejectCall,EndCall,Reconnect})SetWindowPos(Control(id),HWND_BOTTOM,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
