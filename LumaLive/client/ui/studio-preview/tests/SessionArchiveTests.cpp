@@ -21,11 +21,19 @@ static void CheckCaptions(const fs::path& root) {
  };
  for (auto bad : std::vector<std::vector<SessionCue>>{
      {}, {{0,0,"A","bad",{}}}, {{-1,50,"A","bad",{}}}, {{1,2,"A","\xff",{}}},
-     {{0,2,"A","  \r\n",{}}}, {{0,3,"A","ok",std::string(240000,'&')}}}) {
-  file = L"old";
-  Require(!ExportWebVtt("call",bad,folder,file,error) && !error.empty() && file.empty() &&
-          !fs::exists(folder), "bad captions must not create a destination");
+     {{0,2,"A","  \r\n",{}}}, {{0,3,"A","ok",std::string(360000,'&')}}}) {
+  for (auto format : {CaptionFormat::WebVtt, CaptionFormat::Srt}) {
+   file = L"old";
+   Require(!ExportCaptions(format,"call",bad,folder,file,error) && !error.empty() && file.empty() &&
+           !fs::exists(folder), "bad captions must not create a destination");
+  }
  }
+ Require(!ExportCaptions(static_cast<CaptionFormat>(99),"call",cues,folder,file,error) &&
+         !error.empty() && file.empty() && !fs::exists(folder), "unknown caption format");
+ Require(!ExportCaptions(CaptionFormat::Srt,"unknown",cues,folder,file,error) &&
+         !ExportCaptions(CaptionFormat::Srt,"call",cues,L"relative",file,error) &&
+         !ExportCaptions(CaptionFormat::Srt,"call",cues,folder/L"..",file,error) &&
+         !fs::exists(folder), "invalid SRT context or destination");
  Require(!ExportWebVtt("unknown",cues,folder,file,error) && !fs::exists(folder), "invalid VTT context");
  Require(!ExportWebVtt("call",cues,L"relative",file,error) &&
          !ExportWebVtt("call",cues,folder/L"..",file,error), "invalid VTT folder");
@@ -44,7 +52,27 @@ static void CheckCaptions(const fs::path& root) {
  }
  Require(!ExportWebVtt("call",cues,first,file,error) && !error.empty() && file.empty(), "file as folder");
  Require(Archive::List("meeting",error,folder).empty(), "VTT not listed as a Markdown archive");
- std::cout << "PASS: bilingual WebVTT, stable overlap, malformed inputs, unique names and folder checks\n";
+ auto srtCues = cues;
+ srtCues.push_back({1250, 6500, "<i>\n{X}", "{\\an8}字\\N幕", "A\u2028B\u2029C\xc2\x85" "D\r\n</i>"});
+ const std::string srtExpected =
+     "1\r\n00:00:00,000 --> 00:00:05,000\r\n[A B] One ＜b＞ ＆ 2  --＞ 3\r\n结果\r\n\r\n"
+     "2\r\n00:00:00,000 --> 00:00:05,000\r\n[C] Hello\r\n\r\n"
+     "3\r\n00:00:01,250 --> 00:00:06,500\r\n[＜i＞ ｛X｝] ｛\\an8｝字＼N幕\r\nA B C D ＜/i＞\r\n\r\n"
+     "4\r\n100:00:00,123 --> 100:00:05,123\r\n[王] 明天见\r\nTomorrow\r\n\r\n";
+ Require(ExportCaptions(CaptionFormat::Srt,"call",srtCues,folder,file,error) && error.empty() &&
+         file.parent_path()==folder/L"call" && file.extension()==L".srt", "call SRT folder");
+ const auto firstSrt = file;
+ Require(ExportCaptions(CaptionFormat::Srt,"call",srtCues,folder,file,error) &&
+         file!=firstSrt, "unique SRT export");
+ for (const auto& path : {firstSrt,file}) {
+  std::ifstream input(path,std::ios::binary);
+  std::string contents(std::istreambuf_iterator<char>{input}, {});
+  Require(contents==srtExpected, "SRT bytes, numbering, overlap, timestamp, Unicode or markup filtering");
+ }
+ Require(!ExportCaptions(CaptionFormat::Srt,"meeting",cues,firstSrt,file,error) &&
+         !error.empty() && file.empty(), "SRT file as folder");
+ Require(Archive::List("call",error,folder).empty(), "SRT not listed as a Markdown archive");
+ std::cout << "PASS: bilingual WebVTT and SRT, stable overlap, malformed inputs, unique names and folder checks\n";
 }
 int wmain(int argc, wchar_t** argv) {
  SetEnvironmentVariableW(L"LUMALIVE_UI_LANGUAGE", L"en-US");
