@@ -8,6 +8,8 @@
 #include "SessionArchive.hpp"
 #include "SessionArchiveSearch.hpp"
 #include <array>
+#include <chrono>
+#include <functional>
 #include "UiTheme.hpp"
 #include "UiAccessibility.hpp"
 #include <mmsystem.h>
@@ -20,7 +22,9 @@ class AiPanel {
 public:
  enum class Context {Call,Meeting};
  explicit AiPanel(Context context=Context::Call):context_(context){}
- AiPanel(Context context,SessionAi::Transport transport):session(std::move(transport)),context_(context){}
+ AiPanel(Context context,SessionAi::Transport transport,
+         std::function<std::chrono::steady_clock::time_point()> clock=std::chrono::steady_clock::now)
+  :session(std::move(transport),std::move(clock)),context_(context){}
  SessionAi session;
  ~AiPanel(){Close();DeleteObject(background_);DeleteObject(editBackground_);}
  void Open(HWND owner,bool embedded=false){
@@ -30,7 +34,7 @@ public:
   window_=CreateWindowExW(embedded_?WS_EX_CONTROLPARENT:0,cls.lpszClassName,UiLabel(L"AI \u5b57\u5e55\u4e0e\u4f1a\u8bae\u6458\u8981",L"AI captions and summaries"),embedded_?(WS_CHILD|WS_CLIPCHILDREN|WS_CLIPSIBLINGS):WS_OVERLAPPEDWINDOW,embedded_?0:CW_USEDEFAULT,embedded_?0:CW_USEDEFAULT,720,560,owner,nullptr,cls.hInstance,this);
   if(!window_)return;
   dpi_=GetDpiForWindow(window_);font_=UiTheme::Font(S(14));title_=UiTheme::Font(S(24),600);
-  auto add=[&](const wchar_t* type,const wchar_t* label,DWORD style,int id){if(wcscmp(type,L"BUTTON")==0)style|=BS_OWNERDRAW;if(wcscmp(type,L"COMBOBOX")==0)style|=CBS_OWNERDRAWFIXED|CBS_HASSTRINGS;auto h=CreateWindowExW(0,type,label,WS_CHILD|WS_VISIBLE|style,0,0,1,1,window_,reinterpret_cast<HMENU>(INT_PTR(id)),cls.hInstance,nullptr);SendMessageW(h,WM_SETFONT,reinterpret_cast<WPARAM>(font_),TRUE);if(wcscmp(type,L"BUTTON")==0)UiTheme::InstallHover(h);if(wcscmp(type,L"COMBOBOX")==0)UiTheme::InstallCombo(h);if(wcscmp(type,L"EDIT")==0)UiTheme::InstallEdit(h);return h;};
+  auto add=[&](const wchar_t* type,const wchar_t* label,DWORD style,int id){if(wcscmp(type,L"BUTTON")==0&&(style&BS_TYPEMASK)==BS_PUSHBUTTON)style|=BS_OWNERDRAW;if(wcscmp(type,L"COMBOBOX")==0)style|=CBS_OWNERDRAWFIXED|CBS_HASSTRINGS;auto h=CreateWindowExW(0,type,label,WS_CHILD|WS_VISIBLE|style,0,0,1,1,window_,reinterpret_cast<HMENU>(INT_PTR(id)),cls.hInstance,nullptr);SendMessageW(h,WM_SETFONT,reinterpret_cast<WPARAM>(font_),TRUE);if(wcscmp(type,L"BUTTON")==0)UiTheme::InstallHover(h);if(wcscmp(type,L"COMBOBOX")==0)UiTheme::InstallCombo(h);if(wcscmp(type,L"EDIT")==0)UiTheme::InstallEdit(h);return h;};
   note_=add(L"STATIC",UiLabel(L"\u9ed8\u8ba4\u5173\u95ed\u3002\u542f\u7528\u540e\uff0c\u672c\u6b21\u901a\u8bdd\u5404\u65b9\u8bed\u97f3\u5c06\u53d1\u9001\u81f3\u5df2\u914d\u7f6e\u7684 AI \u670d\u52a1\u3002\u8bf7\u544a\u77e5\u53c2\u4f1a\u8005\u3002\u5b57\u5e55\u7ea6\u6bcf 5 \u79d2\u66f4\u65b0\uff0c\u505c\u6b62\u540e\u4e22\u5f03\u672a\u5904\u7406\u7247\u6bb5\u3002",L"Off by default. Enabling sends participant audio to your configured AI service. Inform participants first. Captions update about every five seconds. Stopping discards pending segments."),0,1);
   toggle_=add(L"BUTTON",UiLabel(L"\u542f\u7528\u5b57\u5e55",L"Start captions"),WS_TABSTOP,2);summary_=add(L"BUTTON",UiLabel(L"\u751f\u6210\u6458\u8981\u4e0e\u5f85\u529e",L"Summary and actions"),WS_TABSTOP,3);
   language_=add(L"COMBOBOX",L"",WS_TABSTOP|CBS_DROPDOWNLIST,5);for(auto label:{UiLabel(L"\u82f1\u8bed",L"English"),UiLabel(L"\u4e2d\u6587",L"Chinese"),UiLabel(L"\u65e5\u8bed",L"Japanese"),UiLabel(L"\u97e9\u8bed",L"Korean"),UiLabel(L"\u897f\u73ed\u7259\u8bed",L"Spanish")})SendMessageW(language_,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(label));SendMessageW(language_,CB_SETCURSEL,0,0);
@@ -64,6 +68,9 @@ public:
   extra_[58]=add(L"BUTTON",UiLabel(L"导出",L"Export"),WS_TABSTOP,58);
   extra_[59]=add(L"BUTTON",UiLabel(L"取消",L"Cancel"),WS_TABSTOP,59);
   extra_[60]=add(L"EDIT",L"",WS_TABSTOP|ES_READONLY|ES_MULTILINE|ES_AUTOHSCROLL|ES_AUTOVSCROLL,60);
+  extra_[61]=add(L"BUTTON",L"SRT",WS_TABSTOP|BS_AUTOCHECKBOX,61);
+  SetAccessibleName(extra_[56],UiLabel(L"导出字幕（WebVTT 或 SRT）",L"Export captions as WebVTT or SRT"));
+  SetAccessibleName(extra_[61],UiLabel(L"使用 SRT 格式，取消勾选使用 WebVTT",L"Use SRT format. Uncheck for WebVTT."));
   SendMessageW(extra_[57],EM_SETLIMITTEXT,32760,0);
   SetAccessibleName(extra_[57],UiLabel(L"字幕导出文件夹",L"Caption export folder"));
   SetAccessibleName(extra_[60],UiLabel(L"字幕导出提示和文件路径",L"Caption export status and file path"));
@@ -99,7 +106,7 @@ public:
    SetWindowSubclass(control,SessionKeys,74,reinterpret_cast<DWORD_PTR>(this));
   }
   for(int id:{13,12,11})SetWindowPos(extra_[id],HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
-  for(int id:{14,56,57,58,59,60})SetWindowPos(extra_[id],HWND_BOTTOM,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+  for(int id:{14,56,57,58,59,61,60})SetWindowPos(extra_[id],HWND_BOTTOM,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
   for(int id:{20,21,22,23,24,25,26,28,40,41})SetWindowPos(extra_[id],HWND_BOTTOM,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
   for(int id:{47,48,49,16,18,36,38,39,17,43,44,45}){SetWindowPos(extra_[id],HWND_BOTTOM,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);SetWindowSubclass(extra_[id],ArchiveKeys,73,reinterpret_cast<DWORD_PTR>(this));}
   SendMessageW(text_,EM_SETLIMITTEXT,200000,0);Layout();SetTimer(window_,1,300,nullptr);Refresh();ShowWindow(window_,SW_SHOW);
@@ -165,9 +172,19 @@ private:
   if(!captionSession_)return false;
   // A confirmed write owns its snapshot. Never deliver a late result to another view.
   captionWrite_.reset();captionSession_.reset();captionForm_=false;
+  SendMessageW(extra_[61],BM_SETCHECK,BST_UNCHECKED,0);
   SetWindowTextW(extra_[57],CaptionFolder);
   SetWindowTextW(extra_[60],L"");
   return true;
+ }
+ CaptionFormat SelectedCaptionFormat()const{
+  return SendMessageW(extra_[61],BM_GETCHECK,0,0)==BST_CHECKED?CaptionFormat::Srt:CaptionFormat::WebVtt;
+ }
+ std::wstring CaptionHint()const{
+  const auto suffix=SelectedCaptionFormat()==CaptionFormat::Srt?L".srt":L".vtt";
+  const auto subfolder=context_==Context::Meeting?L"meeting":L"call";
+  return std::wstring(UiLabel(L"明文 ",L"Save a plain text "))+suffix+
+   UiLabel(L" 字幕将保存到 ",L" file in the ")+subfolder+UiLabel(L" 子目录。",L" subfolder.");
  }
  void CaptionNotice(const wchar_t* message,bool form){
   captionForm_=form;
@@ -180,6 +197,7 @@ private:
   const auto current=session.CaptionSessionId();
   if(captionSession_&&current!=*captionSession_){ClearCaptionExport();Layout();return;}
   if(id==59){ClearCaptionExport();Layout();SetFocus(extra_[56]);return;}
+  if(id==61){SetWindowTextW(extra_[60],CaptionHint().c_str());return;}
   captionSession_=current;
   try{
    // Opening the form never writes. Confirming uses the most recent completed cues.
@@ -190,22 +208,22 @@ private:
     return;
    }
    if(id==56){
-    CaptionNotice(context_==Context::Meeting?
-     UiLabel(L"字幕将以明文 .vtt 文件保存到所选文件夹的 meeting 子目录。",L"Save a plain text .vtt file in the meeting subfolder of the selected folder."):
-     UiLabel(L"字幕将以明文 .vtt 文件保存到所选文件夹的 call 子目录。",L"Save a plain text .vtt file in the call subfolder of the selected folder."),true);
+    SendMessageW(extra_[61],BM_SETCHECK,BST_UNCHECKED,0);
+    CaptionNotice(CaptionHint().c_str(),true);
     SetFocus(extra_[57]);SendMessageW(extra_[57],EM_SETSEL,0,-1);
     return;
    }
+   const auto format=SelectedCaptionFormat();
    const auto folder=std::filesystem::path(Field(57));
    const auto state=std::make_shared<CaptionWrite>();
    captionWrite_=state;
    CaptionNotice(UiLabel(L"正在导出字幕…",L"Exporting captions…"),true);
    SetFocus(extra_[60]);
-   std::thread([state,context=ArchiveContext(),cues=std::move(cues),folder]{
+   std::thread([state,format,context=ArchiveContext(),cues=std::move(cues),folder]{
     std::filesystem::path exported;
     std::wstring path,error;
     try{
-     if(ExportWebVtt(context,cues,folder,exported,error))path=exported.wstring();
+     if(ExportCaptions(format,context,cues,folder,exported,error))path=exported.wstring();
     }catch(...){error.clear();}
     std::lock_guard lock(state->mutex);
     state->path=std::move(path);state->error=std::move(error);state->done=true;
@@ -287,7 +305,7 @@ private:
   if(result->skipped)archiveSearchStatus_+=L" · "+std::to_wstring(result->skipped)+UiLabel(L" 条记录无法读取",L" unreadable records skipped");
   PopulateArchives();
  }
- int page_{11};bool settingsLoaded_{false},settingsDirty_{false},loadingSettings_{false};std::array<HWND,61> extra_{};std::vector<SessionArchive::Entry> archives_;std::string archiveDeleteId_;
+ int page_{11};bool settingsLoaded_{false},settingsDirty_{false},loadingSettings_{false};std::array<HWND,62> extra_{};std::vector<SessionArchive::Entry> archives_;std::string archiveDeleteId_;
  bool findComposing_{false},findMissed_{false},shortHeading_{false};
  void UpdateFindHeading(){
   if(!extra_[55])return;
@@ -368,7 +386,7 @@ private:
  void RefreshArchives(){std::wstring error;archives_=SessionArchive::List(ArchiveContext(),error);SendMessageW(extra_[16],CB_RESETCONTENT,0,0);for(const auto& entry:archives_)SendMessageW(extra_[16],CB_ADDSTRING,0,reinterpret_cast<LPARAM>(entry.title.c_str()));EnableWindow(extra_[16],!archives_.empty());if(!archives_.empty())SendMessageW(extra_[16],CB_SETCURSEL,0,0);LoadArchive();if(!error.empty())SetWindowTextW(extra_[19],error.c_str());}
  void SwitchPage(int page){if(page_==11&&page!=11){ClearSessionFind();ClearCaptionExport();}archiveDeleteId_.clear();page_=page;if(page==12&&!archiveFiltered_&&!SearchBusy())RefreshArchives();if(page==13){LoadSettings();RefreshService();RefreshHealth();}Layout();SetFocus(extra_[page]);}
  bool ExtraCommand(WPARAM w){const int id=LOWORD(w);
-  if(id==56||id==58||id==59){if(HIWORD(w)==BN_CLICKED)CaptionCommand(id);return true;}
+  if(id==56||id==58||id==59||id==61){if(HIWORD(w)==BN_CLICKED)CaptionCommand(id);return true;}
   if(id==51){if(HIWORD(w)==EN_CHANGE)SetFindMissed(false);return true;}
   if(id>=52&&id<=54){
    if(HIWORD(w)!=BN_CLICKED||!SessionFindVisible())return true;
@@ -427,7 +445,7 @@ if(id>=11&&id<=13){SwitchPage(id);return true;}if(id==18){SwitchPage(11);return 
   for(int id=51;id<=55;++id)ShowWindow(extra_[id],page_==11?SW_SHOW:SW_HIDE);
   const bool captionNotice=page_==11&&captionSession_.has_value();
   const bool confirmCaption=captionNotice&&captionForm_;
-  for(int id=56;id<=60;++id){
+  for(int id=56;id<=61;++id){
    const bool show=id==56?(page_==11&&!confirmCaption):(id==60?captionNotice:confirmCaption);
    if(id!=56)EnableWindow(extra_[id],show&&(id==60||!captionWrite_));
    ShowWindow(extra_[id],show?SW_SHOW:SW_HIDE);
@@ -473,7 +491,8 @@ if(id>=11&&id<=13){SwitchPage(id);return true;}if(id==18){SwitchPage(11);return 
    position(extra_[57],margin,height-94,contentWidth-200,36);
    position(extra_[58],width-margin-192,height-94,92,36);
    position(extra_[59],width-margin-92,height-94,92,36);
-   position(extra_[60],margin,height-50,contentWidth,44);
+   position(extra_[61],margin,height-50,64,32);
+   position(extra_[60],margin+72,height-46,contentWidth-72,40);
   }else{
    position(extra_[14],margin,height-58,120,36);
    position(extra_[56],margin+128,height-58,120,36);

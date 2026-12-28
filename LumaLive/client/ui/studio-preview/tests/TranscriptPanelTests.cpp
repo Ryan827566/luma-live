@@ -1,6 +1,9 @@
 // Offline exercise of the actual session controls. No account, recording or model.
 #include "UiTheme.hpp"
 #include "AiPanel.hpp"
+#include <algorithm>
+#include <array>
+#include <chrono>
 #include <iostream>
 #include <stdexcept>
 
@@ -63,24 +66,43 @@ void CheckKeys(HWND root, HWND panel, HWND text, const std::wstring& sample) {
 }
 
 // The demonstration uses the production audio queue, cue timing and file writer.
-// Only the recognition/translation provider is replaced in this test executable.
-SessionAi::Transport OfflineProvider() {
-    return [block = size_t{}, translation = size_t{}](
+// Only the test executable uses sample speech, a simulated capture clock and a local provider.
+struct SampleLine {
+    int startSeconds;
+    const char* speaker;
+    const char* source;
+    const char* translation;
+};
+using SampleScript = std::array<SampleLine, 3>;
+constexpr SampleScript callSample{{
+    {0, "小林", "发布计划 <A> & B", "Launch plan"},
+    {5, "小林", "检查双向字幕", "Check both directions"},
+    {10, "小林", "明天见", "See you tomorrow"},
+}};
+constexpr SampleScript meetingSample{{
+    {0, "小林", "讨论预算", "Discuss the budget"},
+    {0, "Alex", "预算已确认", "Budget confirmed"},
+    {5, "小林", "明天见", "See you tomorrow"},
+}};
+
+SessionAi::Transport OfflineProvider(const SampleScript& script) {
+    return [&script, block = size_t{}](
         const std::wstring& path, const std::string& body, const std::wstring&) mutable {
-        static const std::array<std::string, 3> originals{
-            "发布计划 <A> & B", "检查双向字幕", "明天见"};
-        static const std::array<std::string, 3> translations{
-            "Launch plan", "Check both directions", "See you tomorrow"};
-        if (path == L"/transcribe" && body.size() == 480044 && block < originals.size())
-            return SessionAi::Reply{true, originals[block++]};
-        if (path == L"/translate?en" && translation < translations.size() &&
-            body == "[小林] " + originals[translation])
-            return SessionAi::Reply{true, translations[translation++]};
+        if (path == L"/transcribe" && body.size() == 480044 && block < script.size())
+            return SessionAi::Reply{true, script[block++].source};
+        if (path == L"/translate?en") {
+            for (const auto& line : script) {
+                if (body == std::string("[") + line.speaker + "] " + line.source)
+                    return SessionAi::Reply{true, line.translation};
+            }
+        }
         return SessionAi::Reply{false, "Unexpected offline request"};
     };
 }
 
-void PrepareCaptions(SessionAi& session) {
+using CaptureTime = std::chrono::steady_clock::time_point;
+
+void PrepareCaptions(SessionAi& session, const SampleScript& script, CaptureTime& captured) {
     luma::client::media::pipeline::AudioFrame audio;
     audio.sample_rate = 48000;
     audio.channels = 1;
@@ -88,11 +110,15 @@ void PrepareCaptions(SessionAi& session) {
     audio.data.resize(480000, 0);
     session.Enable(true);
     Require(session.AutoTranslate("en"), "Offline translation unavailable");
-    for (int i = 0; i < 3; ++i) session.Submit("小林", audio);
+    for (const auto& line : script) {
+        captured = CaptureTime{} + std::chrono::seconds(line.startSeconds);
+        session.Submit(line.speaker, audio);
+    }
     const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     while (std::chrono::steady_clock::now() < until) {
-        auto cues = session.CaptionCues();
-        if (cues.size() == 3 && !cues.back().translated.empty()) {
+        const auto cues = session.CaptionCues();
+        if (cues.size() == script.size() && std::all_of(cues.begin(), cues.end(),
+                [](const auto& cue) { return !cue.translated.empty(); })) {
             session.Enable(false);
             return;
         }
@@ -102,8 +128,10 @@ void PrepareCaptions(SessionAi& session) {
 }
 
 void Run(AiPanel::Context context, bool interactive, bool captions = false) {
-    AiPanel assistant(context, OfflineProvider());
-    if (captions) PrepareCaptions(assistant.session);
+    const auto& script = context == AiPanel::Context::Meeting ? meetingSample : callSample;
+    CaptureTime captured{};
+    AiPanel assistant(context, OfflineProvider(script), [&captured] { return captured; });
+    if (captions) PrepareCaptions(assistant.session, script, captured);
     const auto window = CreateWindowExW(0, L"LumaTranscriptHost",
         L"LumaLive  |  离线示例 · Offline sample", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, 960, 740, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
@@ -145,9 +173,11 @@ void Run(AiPanel::Context context, bool interactive, bool captions = false) {
         L"09:13   Alex    Launch notes will include setup steps.\r\n"
         L"09:14   小林    今天的发布讨论到这里结束。";
     if (captions) {
-        SetDlgItemTextW(panel, 1, UiLabel(
-            L"离线示例 · 三段合成字幕，未录音或联网。选“导出字幕”，确认保存位置后生成明文 WebVTT 文件。",
-            L"Offline sample with synthetic captions. No recording or network. Choose Export VTT to save a plain text file."));
+        SetDlgItemTextW(panel, 1, context == AiPanel::Context::Meeting ? UiLabel(
+            L"离线会议示例 · 两人同时发言。可导出 WebVTT 或 SRT。未录音或联网。",
+            L"Offline meeting sample. Two speakers overlap. Export WebVTT or SRT. No recording or network.") : UiLabel(
+            L"离线通话示例 · 三段合成字幕。可导出 WebVTT 或 SRT。未录音或联网。",
+            L"Offline call sample. Three synthetic captions. Export WebVTT or SRT. No recording or network."));
     } else {
         ReplaceTranscriptText(text, sample.c_str());
     }
@@ -176,7 +206,8 @@ void Run(AiPanel::Context context, bool interactive, bool captions = false) {
 }
 
 int wmain(int argc, wchar_t** argv) {
-    const bool captions = argc == 2 && std::wstring(argv[1]) == L"--captions";
+    const bool meeting = argc == 2 && std::wstring(argv[1]) == L"--meeting-captions";
+    const bool captions = meeting || (argc == 2 && std::wstring(argv[1]) == L"--captions");
     const bool demo = captions || (argc == 2 && std::wstring(argv[1]) == L"--sample");
     if (!demo && argc != 1) return 2;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -197,7 +228,7 @@ int wmain(int argc, wchar_t** argv) {
         return 1;
     }
     try {
-        Run(AiPanel::Context::Call, demo, captions);
+        Run(meeting ? AiPanel::Context::Meeting : AiPanel::Context::Call, demo, captions);
         if (!demo) {
             Run(AiPanel::Context::Meeting, false);
             std::cout << "PASS: call and meeting search keys, wrap, append, latest, hide, captions off\n";

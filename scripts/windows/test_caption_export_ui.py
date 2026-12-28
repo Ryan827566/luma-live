@@ -1,4 +1,4 @@
-"""Check WebVTT via the real offline launcher and empty Studio call/meeting sessions."""
+"""Check WebVTT and SubRip via both offline launchers and empty Studio sessions."""
 import argparse
 import ctypes as c
 from ctypes import wintypes as w
@@ -25,11 +25,13 @@ ROOT = SCRIPT.parents[2]
 BIN = ROOT / 'output/rtc-config-20261029/Release'
 STUDIO = BIN / 'luma_studio.exe'
 SAMPLE = BIN / 'luma_transcript_panel_tests.exe'
-LAUNCHER = SCRIPT.with_name('Try-Caption-Export.cmd')
+LAUNCHERS = {'call': SCRIPT.with_name('Try-Caption-Export.cmd'),
+             'meeting': SCRIPT.with_name('Try-Meeting-Captions.cmd')}
 SAMPLE_COMMAND = SCRIPT.with_name('Try-Transcript-Find.cmd')
 PREFIX = owned.PREFIX + 'CaptionExport.'
 TIMEOUT = 110
-OPEN, FOLDER, EXPORT, CANCEL, NOTICE = range(56, 61)
+OPEN, FOLDER, EXPORT, CANCEL, NOTICE, SRT = range(56, 62)
+BM_GETCHECK = 0xF0
 WM_COMMAND = 0x111
 u, k = ui.u, jobs.kernel
 k.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
@@ -63,21 +65,39 @@ def sample_window(job, launcher):
             k.CloseHandle(handle)
 
 
-def check_vtt(path):
-    # A fixed independent oracle for the three synthetic 48 kHz blocks.
-    contents = path.read_bytes().decode('utf-8', errors='strict')
-    expected = [
-        'WEBVTT',
-        '00:00:00.000 --> 00:00:05.000\r\n[小林] 发布计划 &lt;A&gt; &amp; B\r\nLaunch plan',
-        '00:00:05.000 --> 00:00:10.000\r\n[小林] 检查双向字幕\r\nCheck both directions',
-        '00:00:10.000 --> 00:00:15.000\r\n[小林] 明天见\r\nSee you tomorrow',
-    ]
-    assert contents == '\r\n\r\n'.join(expected) + '\r\n\r\n'
+def check_captions(path, context, srt):
+    # The meeting speakers overlap: preserve the two 0-5 s cues in input order.
+    first = '00:00:00.000 --> 00:00:05.000'
+    second = '00:00:05.000 --> 00:00:10.000'
+    third = '00:00:10.000 --> 00:00:15.000'
+    if context == 'call':
+        plan = '发布计划 ＜A＞ ＆ B' if srt else '发布计划 &lt;A&gt; &amp; B'
+        cues = [(first, '[小林] ' + plan, 'Launch plan'),
+                (second, '[小林] 检查双向字幕', 'Check both directions'),
+                (third, '[小林] 明天见', 'See you tomorrow')]
+    else:
+        assert context == 'meeting'
+        cues = [(first, '[小林] 讨论预算', 'Discuss the budget'),
+                (first, '[Alex] 预算已确认', 'Budget confirmed'),
+                (second, '[小林] 明天见', 'See you tomorrow')]
+    expected = [] if srt else ['WEBVTT', '']
+    for index, (times, original, translation) in enumerate(cues, 1):
+        if srt:
+            expected.append(str(index))
+            times = times.replace('.', ',')
+        expected.extend((times, original, translation, ''))
+    # Exact UTF-8 bytes also check BOM absence, CRLF, cue separators and final blank line.
+    assert path.read_bytes() == ('\r\n'.join(expected) + '\r\n').encode('utf-8')
+
+
+def caption_hashes(work):
+    return hashes(p for p in work.rglob('*') if p.suffix.lower() in ('.vtt', '.srt'))
 
 
 class CaptionPanel:
-    def __init__(self, root):
+    def __init__(self, root, context):
         self.panel = ui.wait(lambda: transcript.visible_panel(root))
+        self.context = context
 
     def control(self, i):
         handle = u.GetDlgItem(self.panel, i)
@@ -103,74 +123,94 @@ class CaptionPanel:
         ui.put(target, str(path))
         assert ui.text(target) == str(path)
 
-    def open_form(self):
+    def check_format(self, srt):
+        assert ui.message(self.control(SRT), BM_GETCHECK) == int(srt)
+        hint = self.notice().lower()
+        assert 'plain text' in hint and self.context in hint
+        assert ('.srt' if srt else '.vtt') in hint and ('.vtt' if srt else '.srt') not in hint
+
+    def open_form(self, srt=False):
         assert ui.text(self.control(OPEN)) == 'Export VTT'
         self.click(OPEN)
         ui.wait(lambda: self.visible(FOLDER))
-        assert all(self.visible(i) for i in (EXPORT, CANCEL, NOTICE))
-        assert [ui.text(self.control(i)) for i in (EXPORT, CANCEL)] == ['Export', 'Cancel']
-        hint = self.notice().lower()
-        assert '.vtt' in hint and 'plain text' in hint and 'call' in hint
+        assert all(self.visible(i) for i in (EXPORT, CANCEL, SRT, NOTICE))
+        assert [ui.text(self.control(i)) for i in (EXPORT, CANCEL, SRT)] == ['Export', 'Cancel', 'SRT']
+        assert transcript.rect(self.control(SRT)).right <= transcript.rect(self.control(NOTICE)).left
         assert u.GetWindowLongW(self.control(NOTICE), -16) & 0x0800  # ES_READONLY
-        order = (4, FOLDER, EXPORT, CANCEL, NOTICE)
+        order = (4, FOLDER, EXPORT, CANCEL, SRT, NOTICE)
         for a, b in zip(order, order[1:]):
             assert u.GetNextDlgTabItem(self.panel, self.control(a), False) == self.control(b)
             assert u.GetNextDlgTabItem(self.panel, self.control(b), True) == self.control(a)
+        self.check_format(False)
+        if srt:
+            self.click(SRT)
+            self.check_format(True)
 
-    def export(self, folder):
+    def export(self, folder, srt):
         self.choose(folder)
+        assert ui.message(self.control(SRT), BM_GETCHECK) == int(srt)
         self.click(EXPORT)
         ui.wait(lambda: self.visible(OPEN) and not self.visible(FOLDER))
+        assert not self.visible(SRT)
         lines = self.notice().splitlines()
         assert len(lines) == 2 and lines[0] == 'Captions exported.'
         saved = Path(lines[1])
-        assert saved.parent == folder / 'call' and saved.suffix.lower() == '.vtt'
+        assert saved.parent == folder / self.context and saved.suffix == ('.srt' if srt else '.vtt')
         assert saved.resolve() == saved and saved.is_file()
-        check_vtt(saved)
+        check_captions(saved, self.context, srt)
         return saved
 
 
-def sample(job, work, profile, report, stage):
-    stage('launch_sample_cmd')
+def sample(job, work, profile, report, stage, context):
+    stage(context + '_launch_sample_cmd')
     command = [str(Path(os.environ['SystemRoot']) / 'System32/cmd.exe'), '/d', '/c',
-               str(LAUNCHER.relative_to(ROOT))]
+               str(LAUNCHERS[context].relative_to(ROOT))]
     launcher = subprocess.Popen(command, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
     window = ui.wait(lambda: sample_window(job, launcher))
-    panel = CaptionPanel(window)
+    panel = CaptionPanel(window, context)
     assert not u.IsWindowEnabled(panel.control(2)) and not u.IsWindowEnabled(panel.control(12))
-    stage('plain_text_notice_and_cancel')
-    panel.open_form()
-    cancelled = work / 'cancelled'
+    stage(context + '_toggle_notice_and_cancel')
+    panel.open_form(srt=True)
+    cancelled = work / ('cancelled-' + context)
     panel.choose(cancelled)
+    for checked in (False, True):
+        panel.click(SRT)
+        panel.check_format(checked)
+        assert ui.text(panel.control(FOLDER)) == str(cancelled)
     panel.click(CANCEL)
     ui.wait(lambda: panel.visible(OPEN) and not panel.visible(FOLDER))
-    assert not cancelled.exists()
+    assert not panel.visible(SRT) and not cancelled.exists()
 
-    stage('blocked_folder_preserves_file')
-    blocked = profile / 'blocked'
-    blocked.write_bytes(b'keep')
-    panel.open_form()
-    panel.choose(blocked / 'nested')
-    panel.click(EXPORT)
-    ui.wait(lambda: panel.visible(FOLDER) and u.IsWindowEnabled(panel.control(EXPORT))
-            and 'Export failed' in panel.notice())
-    assert str(blocked) not in panel.notice() and blocked.read_bytes() == b'keep'
-
-    stage('retry_bilingual_vtt')
     folder = work / '字幕 export'
-    first = panel.export(folder)
-    before = first.stat()
-    stage('second_export_does_not_replace_first')
-    panel.open_form()
-    second = panel.export(folder)
-    after = first.stat()
-    assert first != second and not first.samefile(second)
-    assert before.st_ino == after.st_ino and before.st_mtime_ns == after.st_mtime_ns
-    assert first.read_bytes() == second.read_bytes()
-    assert set((folder / 'call').iterdir()) == {first, second}
-    report['outputs'] = hashes([first, second])
-    stage('close_sample')
+    blocked = profile / ('blocked-' + context)
+    blocked.write_bytes(b'keep')
+    for srt in (False, True):
+        prefix = context + ('_srt_' if srt else '_vtt_')
+        stage(prefix + 'blocked_folder_preserves_file_and_format')
+        panel.open_form(srt)
+        panel.choose(blocked / 'nested')
+        panel.click(EXPORT)
+        ui.wait(lambda: panel.visible(FOLDER) and u.IsWindowEnabled(panel.control(EXPORT))
+                and 'Export failed' in panel.notice())
+        assert str(blocked) not in panel.notice() and blocked.read_bytes() == b'keep'
+        assert ui.message(panel.control(SRT), BM_GETCHECK) == int(srt)
+
+        stage(prefix + 'retry_bilingual')
+        first = panel.export(folder, srt)
+        before = first.stat()
+        stage(prefix + 'repeat_without_overwrite')
+        panel.open_form(srt)
+        second = panel.export(folder, srt)
+        after = first.stat()
+        assert first != second and not first.samefile(second)
+        assert before.st_ino == after.st_ino and before.st_mtime_ns == after.st_mtime_ns
+        assert first.read_bytes() == second.read_bytes()
+        report['outputs'].update(hashes([first, second]))
+        assert caption_hashes(work) == report['outputs']
+    assert {str(p) for p in (folder / context).iterdir()} == {
+        path for path in report['outputs'] if Path(path).parent == folder / context}
+    stage(context + '_close_sample')
     assert ui.owned(window) and u.PostMessageW(window, 0x10, 0, 0)
     assert launcher.wait(timeout=10) == 0
     assert not cancelled.exists() and blocked.read_bytes() == b'keep'
@@ -199,14 +239,14 @@ def empty_studio(profile, stage):
             stage('empty_' + name)
             ui.message(root, WM_COMMAND, nav)
             ui.message(root, WM_COMMAND, 127)
-            panel = CaptionPanel(root)
+            panel = CaptionPanel(root, name)
             assert panel.panel not in seen
             seen.add(panel.panel)
             assert ui.text(panel.control(2)) == 'Start captions'
             panel.click(OPEN)
             ui.wait(lambda: panel.visible(NOTICE))
             assert panel.notice() == 'No captions to export.'
-            assert panel.visible(OPEN) and not any(panel.visible(i) for i in (FOLDER, EXPORT, CANCEL))
+            assert panel.visible(OPEN) and not any(panel.visible(i) for i in (FOLDER, EXPORT, CANCEL, SRT))
             assert ui.text(panel.control(2)) == 'Start captions'
         stage('close_studio')
         ui.message(root, WM_COMMAND, 117)
@@ -226,7 +266,7 @@ def driver(work, job_name):
     assert profile == work / 'private'
     job = k.OpenJobObjectW(4, False, job_name)
     assert job
-    report = dict(status='running', steps=[], in_owned_job=True)
+    report = dict(status='running', steps=[], outputs={}, in_owned_job=True)
 
     def save():
         (work / 'driver.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
@@ -240,11 +280,12 @@ def driver(work, job_name):
             probe.bind(('127.0.0.1', 0))
             probe.listen(1)
             os.environ['LUMALIVE_AI_GATEWAY_PORT'] = str(probe.getsockname()[1])
-            sample(job, work, profile, report, stage)
+            for context in LAUNCHERS:
+                sample(job, work, profile, report, stage, context)
             empty_studio(profile, stage)
             stage('no_extra_outputs_or_gateway_connections')
             assert not select([probe], [], [], .2)[0]
-            assert hashes(list(work.rglob('*.vtt'))) == report['outputs']
+            assert caption_hashes(work) == report['outputs']
             report['status'] = 'passed'
     except Exception as error:
         report.update(status='failed', error_type=type(error).__name__)
@@ -262,7 +303,7 @@ def driver(work, job_name):
 def run(work):
     work.mkdir(parents=True, exist_ok=False)
     source = ROOT / 'LumaLive/client/ui/studio-preview'
-    inputs = [SCRIPT, LAUNCHER, SAMPLE_COMMAND, SAMPLE, STUDIO, BIN / 'luma_account_ui_fixture.exe',
+    inputs = [SCRIPT, *LAUNCHERS.values(), SAMPLE_COMMAND, SAMPLE, STUDIO, BIN / 'luma_account_ui_fixture.exe',
               SCRIPT.with_name('workspace_auth_fixture.py'), SCRIPT.with_name('run_account_lookup_ui.py'),
               Path(ui.__file__), Path(owned.__file__), Path(jobs.__file__), Path(transcript.__file__),
               source / 'tests/TranscriptPanelTests.cpp', source / 'include/AiPanel.hpp',
@@ -294,7 +335,7 @@ def run(work):
         report = json.loads((work / 'driver.json').read_text(encoding='utf-8'))
         assert result['sha256_before'] == result['sha256_after']
         assert result['exit_code'] == 0 and report['status'] == 'passed' and report['in_owned_job']
-        assert len(report['outputs']) == 2 and hashes(list(work.rglob('*.vtt'))) == report['outputs']
+        assert len(report['outputs']) == 8 and caption_hashes(work) == report['outputs']
         result.update(status='passed', steps=len(report['steps']))
     except Exception as error:
         result['error_type'] = type(error).__name__

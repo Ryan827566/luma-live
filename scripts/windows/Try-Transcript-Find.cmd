@@ -12,8 +12,14 @@ if not exist "%sample%" (
     echo Build the Release target luma_transcript_panel_tests first.
     exit /b 1
 )
+if /i "%~1"=="--meeting-captions" (
+    echo Offline meeting. Choose WebVTT or SRT to save plain text after confirmation.
+    "%sample%" --meeting-captions
+    if errorlevel 1 exit /b 1
+    exit /b 0
+)
 if /i "%~1"=="--captions" (
-    echo Offline captions. Export VTT saves a plain text file only after confirmation.
+    echo Offline captions. Choose WebVTT or SRT to save plain text after confirmation.
     "%sample%" --captions
     if errorlevel 1 exit /b 1
     exit /b 0
