@@ -1,11 +1,17 @@
 // Standalone, offline visual fixture for the production caption renderer.
 #include "CaptionOverlay.hpp"
+#include "SessionAi.hpp"
+#include <array>
+#include <cwchar>
+#include <optional>
 
 namespace {
 using luma::client::ui::preview::DrawCaptionOverlay;
+using luma::client::ui::preview::SessionAi;
+using luma::client::ui::preview::UiUtf8;
 
 constexpr wchar_t WindowClass[] = L"LumaCaptionPreview";
-constexpr UINT_PTR CloseTimer = 1;
+constexpr UINT_PTR CloseTimer = 1, CaptionTimer = 2;
 constexpr COLORREF White = RGB(243, 247, 255);
 constexpr COLORREF Muted = RGB(193, 205, 224);
 constexpr COLORREF Mint = RGB(106, 235, 197);
@@ -39,9 +45,99 @@ constexpr Participant People[] = {
      RGB(77, 47, 47), RGB(255, 178, 155)}
 };
 
+std::wstring Wide(const std::string& text) {
+    if (text.empty()) return {};
+    const int size = MultiByteToWideChar(CP_UTF8, 0, text.data(), int(text.size()), nullptr, 0);
+    std::wstring result(size, 0);
+    MultiByteToWideChar(CP_UTF8, 0, text.data(), int(text.size()), result.data(), size);
+    return result;
+}
+
+// Keep the ordinary layout fixture independent of the meeting's six-speaker limit.
+struct SpeakerChange {
+    static constexpr int Seats = 6, Guest = 6, Rejoined = 7;
+    static constexpr Participant ReturnLine{People[Guest].name, L"我回来了，咖啡馆五点开门。",
+        L"I'm back. The café opens at five.", People[Guest].background, People[Guest].accent};
+    static const Participant& Line(int id) { return id == Rejoined ? ReturnLine : People[id]; }
+
+    // One byte marker per synthetic clip. A mixed WAV must be visible as a failure,
+    // even if both halves came from participants with the same display name.
+    static SessionAi::Reply Simulate(const std::wstring& path, const std::string& body, const std::wstring&) {
+        if (path == L"/transcribe" && body.size() == 44 + 480000 && body.starts_with("RIFF")) {
+            const auto marker = static_cast<unsigned char>(body[44]);
+            if (marker >= 1 && marker <= Rejoined + 1) {
+                if (body.find_first_not_of(body[44], 44) != std::string::npos)
+                    return {true, "错误：混入了重连前的音频"};
+                return {true, UiUtf8(Line(marker - 1).source)};
+            }
+        }
+        if (path == L"/translate?en") {
+            for (int id = 0; id <= Rejoined; ++id)
+                if (body.ends_with(UiUtf8(Line(id).source))) return {true, UiUtf8(Line(id).translation)};
+        }
+        return {false, "Unexpected offline sample"};
+    }
+
+    // Freeze the demo between keystrokes. Waiting at a step must not flush a
+    // partial block through the microphone-gap rule or time out the caption.
+    static std::chrono::steady_clock::time_point PausedClock() { return {}; }
+    SessionAi ai{Simulate, PausedClock};
+    std::array<SessionAi::Caption, Seats> captions{};
+    int step = 0;
+    int ClipFor(int seat) const {
+        if (seat != Seats - 1 || step == 0) return seat;
+        return step == 1 ? Guest : Rejoined;
+    }
+    const Participant& Person(int seat) const { return Line(ClipFor(seat)); }
+
+    void Submit(int id, bool half = false) {
+        luma::client::media::pipeline::AudioFrame pcm;
+        pcm.channels = 1;
+        pcm.format = luma::client::media::pipeline::AudioSampleFormat::S16;
+        pcm.data.assign(half ? 240000 : 480000, static_cast<std::uint8_t>(id + 1));
+        ai.Submit(UiUtf8(Line(id).name), pcm, id + 1);
+    }
+
+    void ShowStep(int next) {
+        step = next;
+        if (step == 0) {
+            ai.Reset();
+            ai.Enable(true);
+            ai.AutoTranslate("en");
+        }
+        std::map<std::string, std::uint64_t> members;
+        for (int seat = 0; seat < Seats; ++seat)
+            members.emplace(UiUtf8(Person(seat).name), ClipFor(seat) + 1);
+        ai.SetMeetingRoster(members);
+        if (step == 0) {
+            for (int seat = 0; seat < Seats; ++seat) Submit(seat);
+        } else if (step == 1) {
+            Submit(Guest);
+            Submit(Guest, true); // Left unfinished when this connection disappears.
+        } else {
+            Submit(Rejoined, true); // First half on step 2, second on step 3.
+        }
+        Refresh();
+    }
+
+    bool Refresh() {
+        bool changed = false;
+        for (int seat = 0; seat < Seats; ++seat) {
+            auto current = ai.CaptionFor(UiUtf8(Person(seat).name), PausedClock());
+            auto& previous = captions[seat];
+            if (current.original != previous.original || current.translated != previous.translated) {
+                previous = std::move(current);
+                changed = true;
+            }
+        }
+        return changed;
+    }
+};
+
 struct Preview {
     int count = 2;
     bool bilingual = true;
+    std::optional<SpeakerChange> meeting;
 };
 
 HFONT MakeFont(int height, int weight = FW_NORMAL) {
@@ -76,7 +172,7 @@ void Render(HDC dc, RECT client, const Preview& view) {
     const int unit = std::clamp(std::min(w / 62, h / 38), 13, 22);
     const int inset = unit, gutter = unit * 2 / 3;
     const int header = unit * 7 / 2, footer = unit * 7 / 2;
-    const int columns = view.count == 9 ? 3 : 2, rows = view.count / columns;
+    const int columns = view.count >= 6 ? 3 : 2, rows = view.count / columns;
     const int width = w - 2 * inset + gutter, height = h - header - footer + gutter;
     const int labelHeight = 2 * unit;
     const int videoHeight = height / rows - gutter - labelHeight;
@@ -88,15 +184,19 @@ void Render(HDC dc, RECT client, const Preview& view) {
     HFONT avatar = MakeFont(diameter * 2 / 5, FW_SEMIBOLD);
     HFONT caption = MakeFont(captionSize);
     const auto mode = std::to_wstring(view.count) + (view.bilingual ? L" 格布局演示   ·   中英双语" : L" 格布局演示   ·   中文单语");
-    Label(dc, {inset, 0, w / 2, header}, mode.c_str(), title, White);
-    Label(dc, {w / 2, 0, w - inset, header}, L"离线示例  ·  不录音  ·  15 分钟后关闭", body, Muted, DT_RIGHT);
+    const wchar_t* steps[] = {L"六人会议 · 顾言发言", L"顾言离开 · 叶青加入",
+                              L"叶青重连 · 2.5 秒，等待后半句", L"叶青重连 · 已说 5 秒"};
+    Label(dc, {inset, 0, w / 2, header}, view.meeting ? steps[view.meeting->step] : mode.c_str(), title, White);
+    Label(dc, {w / 2, 0, w - inset, header}, view.meeting ? L"离线演示  ·  合成音频  ·  模拟识别和翻译"
+              : L"离线示例  ·  不录音  ·  15 分钟后关闭", body, Muted, DT_RIGHT);
 
     for (int i = 0; i < view.count; ++i) {
-        const auto& person = People[i];
+        const auto& person = view.meeting ? view.meeting->Person(i) : People[i];
+        const bool active = i == (view.meeting ? SpeakerChange::Seats - 1 : 0);
         const int x = i % columns, y = i / columns;
         RECT tile{inset + x * width / columns, header + y * height / rows,
                   inset + (x + 1) * width / columns - gutter, header + (y + 1) * height / rows - gutter};
-        if (i == 0) {
+        if (active) {
             // The active border must not shrink the caption area in the tightest grid.
             RECT outline = tile;
             InflateRect(&outline, 2, 2);
@@ -112,10 +212,15 @@ void Render(HDC dc, RECT client, const Preview& view) {
         const wchar_t initial[] = {person.name[0], 0};
         Panel(dc, icon, person.accent, diameter);
         Label(dc, icon, initial, avatar, person.background, DT_CENTER);
-        DrawCaptionOverlay(dc, video, person.source, view.bilingual ? person.translation : L"", caption);
+        if (view.meeting) {
+            const auto& line = view.meeting->captions[i];
+            DrawCaptionOverlay(dc, video, Wide(line.original), view.bilingual ? Wide(line.translated) : L"", caption);
+        } else {
+            DrawCaptionOverlay(dc, video, person.source, view.bilingual ? person.translation : L"", caption);
+        }
         Label(dc, {tile.left + unit, video.bottom, cx, tile.bottom}, person.name, body, White);
         Label(dc, {cx, video.bottom, tile.right - unit, tile.bottom},
-              i == 0 ? L"主持人 · 发言中" : L"在线", body, i == 0 ? Mint : Muted, DT_RIGHT);
+              active ? (view.meeting ? L"发言中" : L"主持人 · 发言中") : L"在线", body, active ? Mint : Muted, DT_RIGHT);
     }
 
     const auto key = [&](int x, const wchar_t* shortcut, const wchar_t* action) {
@@ -126,7 +231,7 @@ void Render(HDC dc, RECT client, const Preview& view) {
         Label(dc, {cap.right + gutter, h - footer, w - inset, h}, action, body, White);
     };
     const int left = (w - 29 * unit) / 2;
-    key(left, L"空格", L"切换人数");
+    key(left, L"空格", view.meeting ? L"下一步" : L"切换人数");
     key(left + 11 * unit, L"B", L"单语 / 双语");
     key(left + 23 * unit, L"Esc", L"退出");
 
@@ -152,14 +257,22 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM key, LPARAM data) 
         return 0;
     }
     case WM_CREATE:
+        if (reinterpret_cast<const CREATESTRUCTW*>(data)->lpCreateParams) {
+            view.count = SpeakerChange::Seats;
+            view.meeting.emplace().ShowStep(0);
+            if (!SetTimer(window, CaptionTimer, 100, nullptr)) return -1;
+        }
         return SetTimer(window, CloseTimer, 15 * 60 * 1000, nullptr) ? 0 : -1;
     case WM_TIMER:
         if (key == CloseTimer) DestroyWindow(window);
+        else if (key == CaptionTimer && view.meeting && view.meeting->Refresh())
+            InvalidateRect(window, nullptr, FALSE);
         return 0;
     case WM_KEYDOWN:
         if (data & (1L << 30)) return 0; // Ignore held keys.
         if (key == VK_ESCAPE) { DestroyWindow(window); return 0; }
-        if (key == VK_SPACE) view.count = view.count == 2 ? 4 : view.count == 4 ? 9 : 2;
+        if (key == VK_SPACE && view.meeting) view.meeting->ShowStep((view.meeting->step + 1) % 4);
+        else if (key == VK_SPACE) view.count = view.count == 2 ? 4 : view.count == 4 ? 9 : 2;
         else if (key == 'B') view.bilingual = !view.bilingual;
         else break;
         InvalidateRect(window, nullptr, FALSE);
@@ -192,6 +305,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM key, LPARAM data) 
     }
     case WM_DESTROY:
         KillTimer(window, CloseTimer);
+        if (view.meeting) KillTimer(window, CaptionTimer);
         PostQuitMessage(0);
         return 0;
     }
@@ -199,7 +313,8 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM key, LPARAM data) 
 }
 } // namespace
 
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int show) {
+    if (*args && std::wcscmp(args, L"--speaker-change") != 0) return 2;
     WNDCLASSW wc{};
     wc.style = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc = WindowProc;
@@ -216,7 +331,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     HWND window = CreateWindowExW(0, WindowClass, L"LumaLive 字幕预览", WS_OVERLAPPEDWINDOW,
                                   work.left + (work.right - work.left - w) / 2,
                                   work.top + (work.bottom - work.top - h) / 2,
-                                  w, h, nullptr, nullptr, instance, nullptr);
+                                  w, h, nullptr, nullptr, instance, *args ? args : nullptr);
     if (!window) return 1;
     ShowWindow(window, show);
     MSG message{};

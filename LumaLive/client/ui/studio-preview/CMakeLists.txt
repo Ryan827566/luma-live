@@ -147,7 +147,7 @@ if(LUMA_PREVIEW_STANDALONE)
   add_executable(luma_caption_preview WIN32 tests/CaptionPreview.cpp)
   target_include_directories(luma_caption_preview PRIVATE include)
   target_compile_options(luma_caption_preview PRIVATE /utf-8)
-  target_link_libraries(luma_caption_preview PRIVATE user32 gdi32)
+  target_link_libraries(luma_caption_preview PRIVATE user32 gdi32 luma_client_media_pipeline winhttp)
 endif()
 
 add_executable(luma_caption_overlay_tests tests/CaptionOverlayTests.cpp)
