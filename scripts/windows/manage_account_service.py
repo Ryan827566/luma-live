@@ -291,16 +291,16 @@ def supervisor_command(job_name):
     return [sys.executable,'-B',str(Path(__file__).resolve()),'_run-owned','--launch-job',job_name]
 
 
-def _start(timeout=25, *, prepare_service=True):
-    # Only the certificate transaction controller skips preparation, while it
-    # holds operation_lock and has validated its journal and complete TLS pair.
+def _start(timeout=25, *, prepare_service=True, worker_command=None):
+    # Transaction recovery and the pre-provisioned local bundle skip preparation.
+    # Both must hold operation_lock and validate the journal and TLS pair first.
     if prepare_service:prepare()
     if ready():return
     process=None;job=None;handed_off=False
     job_name=NAME+'.launch.'+uuid.uuid4().hex
     try:
         with (BASE/'supervisor.log').open('ab',buffering=0) as log:
-            process=subprocess.Popen(supervisor_command(job_name),cwd=ROOT,
+            process=subprocess.Popen((worker_command or supervisor_command)(job_name),cwd=ROOT,
                 stdin=subprocess.PIPE,stdout=log,stderr=log,creationflags=subprocess.CREATE_NO_WINDOW)
         # The worker cannot start a server until it is inside this temporary
         # subtree job. Its supervisor retains its separate server job afterward.
