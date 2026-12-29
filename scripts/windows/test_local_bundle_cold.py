@@ -6,7 +6,9 @@ from pathlib import Path
 import secrets
 import shutil
 import socket
+import ssl
 import subprocess
+import threading
 import sys
 import tempfile
 import time
@@ -38,6 +40,27 @@ def setup_certificate(service):
     service.PROVIDERS.write_bytes(service.pg.dpapi(json.dumps(disabled).encode()))
 
 
+def check_fixture_login(service):
+    # Use only the test CA we just generated and an ephemeral high port.
+    sys.path.append(str(Path(__file__).resolve().parent))
+    import test_account_reliability as protocol
+    require(service.PORT > 20000 and service.ROOT.parent == WORK.resolve(), 'Unsafe account endpoint')
+    context = ssl.create_default_context(cafile=str(service.CERTS / 'ca.pem'))
+    connections = protocol.Connections()
+    seen, lock = set(), threading.Lock()
+    try:
+        client = protocol.Client(service.PORT, context, connections)
+        user = protocol.register(client, 0)
+        client.close()
+        for use_username in (False, True):
+            client = protocol.Client(service.PORT, context, connections)
+            protocol.authenticated_cycle(client, user, seen, lock, use_username=use_username)
+            client.close()
+    finally:
+        connections.close_all()
+    print('PASS: fixture registration, email and username login, session validation and logout', flush=True)
+
+
 def actor(case):
     require(sys.stdin.buffer.readline(64) == PERMIT, 'Missing Job permit')
     require(case.parent == WORK.resolve() and case.name.startswith('local-cold-'), 'Invalid fixture')
@@ -61,6 +84,7 @@ def actor(case):
     try:
         require(app.ensure_services(service, False) == 'started', 'Startup failed')
         require(service.ready() and pg.running(), 'Readiness failed')
+        check_fixture_login(service)
         state = service.STATE.read_bytes()
         require(app.ensure_services(service, False) == 'reused', 'Reuse failed')
         require(service.STATE.read_bytes() == state, 'Supervisor changed on reuse')

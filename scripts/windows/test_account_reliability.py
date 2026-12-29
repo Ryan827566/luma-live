@@ -141,8 +141,9 @@ def register(client, index):
     return user
 
 
-def authenticated_cycle(client, user, seen, seen_lock):
-    challenge = expect(client.exchange(5, user['email'], user['device'], user['display']), 6, 4)
+def authenticated_cycle(client, user, seen, seen_lock, *, use_username=False):
+    identifier = user['username'] if use_username else user['email']
+    challenge = expect(client.exchange(5, identifier, user['device'], user['display']), 6, 4)
     require(challenge[2] == '0' and len(challenge[1]) == 64, 'unexpected_login_challenge')
     proof = hmac.new(verifier(user['password'], challenge),
                      bytes.fromhex(challenge[1]), 'sha256').hexdigest()
