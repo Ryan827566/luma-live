@@ -3,6 +3,7 @@ from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
+import runpy
 import ssl
 import subprocess
 import sys
@@ -50,9 +51,12 @@ class LocalLauncherTests(unittest.TestCase):
                                        lambda path, *a, **kw: manifest if path.name == 'deployment.json'
                                        else launcher.ENDPOINT))
         self.enterContext(patch.object(Path, 'resolve', lambda path: path))
-        self.enterContext(patch('builtins.print'))
+        self.console = self.enterContext(patch('builtins.print'))
         self.enterContext(patch.dict(os.environ, {
             'LOCALAPPDATA': 'D:/fixture/private',
+            'USERNAME': 'private-canary',
+            'TEMP': os.environ['TEMP'],
+            'TMP': os.environ['TMP'],
             'LUMALIVE_AUTH_ENV': 'test',
             'LUMALIVE_AUTH_TLS_CA_FILE': 'wrong-ca',
             'LUMALIVE_AUTH_TLS_KEY_FILE': 'server-only',
@@ -68,6 +72,119 @@ class LocalLauncherTests(unittest.TestCase):
     def assert_no_start(self):
         self.service._start.assert_not_called()
         self.database.assert_not_called()
+
+    def assert_diagnostic(self, code, *args, status=1):
+        self.console.reset_mock()
+        with patch.object(sys, 'argv', ['run_local_client.py', *args]):
+            self.assertEqual(launcher.cli(), status)
+        errors = [item.args for item in self.console.call_args_list if item.kwargs.get('file') is sys.stderr]
+        self.assertEqual(errors, [(f'[LL-{code}] {launcher.MESSAGES[code]}',)])
+        output = '\n'.join(' '.join(map(str, item.args)) for item in self.console.call_args_list)
+        self.assertTrue(output.isascii())
+        for private in ('private-canary', 'fixture', 'server-only', 'wrong-ca', 'Traceback',
+                        'RuntimeError', 'CalledProcessError', 'TimeoutExpired', 'FileNotFoundError'):
+            self.assertNotIn(private, output)
+
+    def test_missing_helper_fails_without_an_import_traceback(self):
+        with patch.dict(sys.modules, {'local_bundle_database': None}), \
+             patch.object(sys, 'path', sys.path.copy()), patch.object(sys, 'argv', ['private-canary']), \
+             self.assertRaises(SystemExit) as result:
+            runpy.run_path(launcher.__file__, run_name='__main__')
+        self.assertEqual(result.exception.code, 1)
+        self.console.assert_called_once_with(f'[LL-101] {launcher.MESSAGES[101]}', file=sys.stderr, flush=True)
+        self.run.assert_not_called()
+
+    def test_deployment_profile_lock_and_certificate_diagnostics(self):
+        private = 'private-canary'
+        for code, source, method in [
+            (101, launcher, 'deployment'), (102, Path, 'mkdir'),
+            (103, self.service, 'operation_lock'), (104, self.service, 'require_no_certificate_transaction'),
+            (105, launcher, 'digest'),
+        ]:
+            with self.subTest(code=code), patch.object(source, method, side_effect=FileNotFoundError(private)):
+                self.assert_diagnostic(code)
+        self.digests[self.service.CERTS / 'ca.pem'] = b'wrong'
+        self.assert_diagnostic(106)
+        self.run.assert_not_called()
+        self.assert_no_start()
+
+    def test_unready_or_occupied_diagnostics(self):
+        self.service.ready.return_value = False
+        self.service.port_occupied.return_value = True
+        self.assert_diagnostic(107, '--check')
+        self.service.port_occupied.assert_not_called()
+        self.assert_diagnostic(108)
+        self.run.assert_not_called()
+        self.assert_no_start()
+
+    def test_deployment_preflight_diagnostics(self):
+        self.service.ready.return_value = False
+        with patch.object(Path, 'read_text', return_value='private-canary'):
+            self.assert_diagnostic(101)
+        self.digests[self.installed] = b'changed'
+        self.assert_diagnostic(109)
+        self.digests[self.installed] = b'binary'
+        self.service.PROVIDERS.is_file.return_value = False
+        self.assert_diagnostic(110)
+        self.service.PROVIDERS.is_file.return_value = True
+        self.tls.return_value.load_cert_chain.side_effect = ssl.SSLError('private-canary')
+        self.assert_diagnostic(111)
+        self.assert_no_start()
+        self.run.assert_not_called()
+
+    def test_database_account_and_worker_diagnostics(self):
+        self.service.ready.return_value = False
+        self.database.side_effect = RuntimeError('private-canary')
+        self.assert_diagnostic(112)
+        self.service._start.assert_not_called()
+        self.database.side_effect = None
+        self.service._start.side_effect = RuntimeError('private-canary')
+        self.assert_diagnostic(113)
+        self.service._start.side_effect = None
+        self.assert_diagnostic(113)  # No exception, but the service never became ready.
+        self.service.run_worker.side_effect = RuntimeError('private-canary')
+        self.assert_diagnostic(113, '_run-owned', '--launch-job', 'private-canary')
+        self.service.run_worker.assert_called_once_with('private-canary')
+        self.run.assert_not_called()
+
+    def test_probe_diagnostics_and_untrusted_child_output(self):
+        private = 'private-canary'
+        cases = [(FileNotFoundError(private), 201),
+                 (subprocess.TimeoutExpired([private], 25, output=private, stderr=private), 208)]
+        for exit_code in (2, 3, 4, 5, 6, 7, 99, -1):
+            cases.append((subprocess.CalledProcessError(exit_code, [private], output=private, stderr=private),
+                          200 + exit_code if 2 <= exit_code <= 7 else 207))
+        for error, code in cases:
+            with self.subTest(code=code):
+                self.run.reset_mock()
+                self.run.side_effect = error
+                self.assert_diagnostic(code)
+                self.run.assert_called_once()
+                self.assertEqual(self.run.call_args.kwargs['stdout'], subprocess.DEVNULL)
+                self.assertEqual(self.run.call_args.kwargs['stderr'], subprocess.DEVNULL)
+        self.assert_no_start()
+
+    def test_client_diagnostics_preserve_exit_status(self):
+        self.run.side_effect = [Mock(returncode=0), FileNotFoundError('private-canary')]
+        self.assert_diagnostic(301)
+        self.run.side_effect = [Mock(returncode=0), Mock(returncode=17)]
+        self.assert_diagnostic(302, status=17)
+        self.assert_no_start()
+
+    def test_usage_and_unexpected_errors_do_not_echo_private_input(self):
+        self.assert_diagnostic(900, '--private-canary', status=2)
+        with patch.object(launcher, 'main', side_effect=RuntimeError('private-canary')):
+            self.assert_diagnostic(999)
+        self.assert_no_start()
+        self.run.assert_not_called()
+
+    def test_check_success_reports_pass_and_no_diagnostics(self):
+        with patch.object(sys, 'argv', ['run_local_client.py', '--check']):
+            self.assertEqual(launcher.cli(), 0)
+        self.assertFalse(any(c.kwargs.get('file') is sys.stderr for c in self.console.call_args_list))
+        self.assertTrue(any(c.args[0].startswith('PASS:') for c in self.console.call_args_list))
+        self.run.assert_called_once()
+        self.assert_no_start()
 
     def test_ready_reuses_existing_services(self):
         self.assertEqual(launcher.ensure_services(self.service, False), 'reused')
@@ -211,8 +328,10 @@ class LocalLauncherTests(unittest.TestCase):
                          str(Path('D:/fixture/private/account-connection.conf')))
         self.assertEqual(self.run.call_args_list, [
             call([str(self.bundle / 'luma_account_connection_probe.exe')],
-                 env=env, cwd=self.bundle, timeout=25, check=True),
-            call([str(self.bundle / 'luma_studio.exe')], env=env, cwd=self.bundle)])
+                 env=env, cwd=self.bundle, timeout=25, check=True,
+                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
+            call([str(self.bundle / 'luma_studio.exe')], env=env, cwd=self.bundle,
+                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)])
         self.assert_no_start()
 
     def test_probe_error_never_opens_studio(self):
