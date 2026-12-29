@@ -43,6 +43,17 @@ def extract_postgres(dest):
                 shutil.copyfileobj(inp, out)
 
 
+def write_launchers(dest):
+    # Both language variants have exactly the same options and exit behavior.
+    for source, names in (
+            ('Start-LumaLive-Local.cmd', ('Start-LumaLive.cmd', '一键启动.cmd')),
+            ('Check-LumaLive-Local.cmd', ('Check-LumaLive.cmd', '检查登录连接.cmd'))):
+        script = _source_file(SCRIPTS / source).read_text(encoding='ascii')
+        for name in names:
+            with (dest / name).open('x', encoding='ascii', newline='\r\n') as out:
+                out.write(script)
+
+
 def package(release, probe):
     if os.name != 'nt' or ROOT.drive.upper() != 'D:':
         raise OSError('A local Windows D: workspace is required')
@@ -84,9 +95,7 @@ def package(release, probe):
         'workspace': str(ROOT), 'server_sha256': _sha256(dest / 'server/luma_auth_server.exe')
     }, indent=2), encoding='utf-8')
     copy_file(SCRIPTS / 'local_client_readme.md', dest / 'README.md')
-    copy_file(SCRIPTS / 'Start-LumaLive-Local.cmd', dest / 'Start-LumaLive.cmd')
-    (dest / '一键启动.cmd').write_text('@echo off\nsetlocal DisableDelayedExpansion\n"%~dp0Start-LumaLive.cmd"\n',
-                                      encoding='ascii', newline='\r\n')
+    write_launchers(dest)
     records = {f.relative_to(dest).as_posix(): {'size_bytes': f.stat().st_size, 'sha256': _sha256(f)}
                for f in sorted(dest.rglob('*')) if f.is_file()}
     (dest / 'manifest.json').write_text(json.dumps({
