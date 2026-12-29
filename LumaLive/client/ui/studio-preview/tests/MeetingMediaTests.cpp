@@ -14,8 +14,9 @@ using namespace std::chrono_literals;
 void require(bool ok,const char* message){if(!ok)throw std::runtime_error(message);}
 int main(){CoInitializeEx(nullptr,COINIT_MULTITHREADED);int result=0;try{
  luma::server::signaling::TcpSignalingServer server;unsigned short port=19600;while(port<19700&&!server.Start(port))++port;require(port<19700,"server start");
- std::array<std::array<std::atomic<int>,3>,3> videos{},audio{};std::array<Media,3> clients;std::array<int,3> mixed{};
- auto start=[&](int index,bool create){Media::Callbacks cb;cb.video=[&,index](const std::string& id,Media::Video frame){int from=id[0]-'a';if(from>=0&&from<3&&frame.width==160&&frame.height==120)++videos[index][from];};cb.audio=[&,index](const std::string& id,Media::Audio frame){int from=id[0]-'a';if(from<0||from>=3)return;for(size_t n=0;n+1<frame.data.size();n+=2){int16_t sample;std::memcpy(&sample,frame.data.data()+n,2);if(std::abs(int(sample))>100){++audio[index][from];break;}}};return clients[index].Start("127.0.0.1",port,"media-test",std::string(1,char('a'+index)),create,cb,{});};
+ std::array<std::array<std::atomic<int>,3>,3> videos{},audio{};std::array<std::array<std::atomic<std::uint64_t>,3>,3> audioInstances{};
+ std::array<Media,3> clients;std::array<int,3> mixed{};
+ auto start=[&](int index,bool create){Media::Callbacks cb;cb.video=[&,index](const std::string& id,Media::Video frame){int from=id[0]-'a';if(from>=0&&from<3&&frame.width==160&&frame.height==120)++videos[index][from];};cb.audio=[&,index](const std::string& id,std::uint64_t instance,Media::Audio frame){int from=id[0]-'a';if(from<0||from>=3)return;for(size_t n=0;n+1<frame.data.size();n+=2){int16_t sample;std::memcpy(&sample,frame.data.data()+n,2);if(std::abs(int(sample))>100){audioInstances[index][from]=instance;++audio[index][from];break;}}};return clients[index].Start("127.0.0.1",port,"media-test",std::string(1,char('a'+index)),create,cb,{});};
  require(start(0,true),"host start");auto deadline=std::chrono::steady_clock::now()+3s;while(!clients[0].Session().IsHost()&&std::chrono::steady_clock::now()<deadline){clients[0].Poll();std::this_thread::sleep_for(5ms);}require(clients[0].Session().IsHost(),"host registration");require(start(1,false)&&start(2,false),"join peers");
  Media::Video frame;frame.width=160;frame.height=120;frame.format=luma::client::media::pipeline::PixelFormat::I420;frame.data.resize(28800,128);
  Media::Audio pcm;pcm.sample_rate=48000;pcm.channels=1;pcm.format=luma::client::media::pipeline::AudioSampleFormat::S16;pcm.data.resize(960);
@@ -25,6 +26,10 @@ int main(){CoInitializeEx(nullptr,COINIT_MULTITHREADED);int result=0;try{
  deadline=std::chrono::steady_clock::now()+20s;while(!complete()&&std::chrono::steady_clock::now()<deadline)pump();
  for(int to=0;to<3;++to)for(int from=0;from<3;++from)if(to!=from)std::cout<<from<<"->"<<to<<" video="<<videos[to][from]<<" audible="<<audio[to][from]<<'\n';require(complete(),"Not all six directed media paths decoded");for(auto blocks:mixed)require(blocks>0,"Decoded audio did not reach meeting mixer");
  for(int to=0;to<3;++to)for(int from=0;from<3;++from)if(to!=from)require(clients[to].PeerState(std::string(1,char('a'+from)))=="connected","decoded peer is not connected");
+ for(int to=0;to<3;++to)for(int from=0;from<3;++from)if(to!=from){
+  const auto& remote=clients[to].Session().Members().at(std::string(1,char('a'+from)));
+  require(remote.instance!=0&&audioInstances[to][from]==remote.instance,"audio did not carry the remote membership");
+ }
  require(clients[0].PeerState("unknown")=="absent","unknown peer state");
  // Both negotiation roles can rebuild one link; the third participant must keep streaming.
  const auto epoch=clients[0].Session().Epoch();

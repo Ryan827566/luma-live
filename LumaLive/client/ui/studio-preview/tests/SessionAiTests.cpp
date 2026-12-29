@@ -84,6 +84,91 @@ void CheckCueGaps(const AudioFrame& audio){
  Check(row.startMs==50000&&row.endMs==55000,"dropped block did not advance capture time");
 }
 
+void CheckMeetingRoster(const AudioFrame& audio){
+ auto now=std::chrono::steady_clock::time_point{};
+ auto half=audio;half.data.resize(240000);
+ auto oldHalf=half;std::fill(oldHalf.data.begin(),oldHalf.data.end(),1);
+ SessionAi meeting([](const auto&,const std::string& wav,const auto&){
+  return SessionAi::Reply{true,wav.find_first_not_of('\0',44)==std::string::npos?"clean":"old PCM"};
+ },[&]{return now;});
+ const auto sessionId=meeting.CaptionSessionId();
+ meeting.Enable(true);
+ meeting.Submit("remote",audio,2); // An instance requires a roster.
+ now+=1s;meeting.SetMeetingRoster({});meeting.Submit("self",audio);
+ now+=1s;
+ std::map<std::string,std::uint64_t> members{{"self",1},{"alex",2},{"bo",3},{"cam",4},{"dee",5},{"eli",6}};
+ meeting.SetMeetingRoster(members);
+ meeting.Submit("self",audio);meeting.Submit("alex",audio,2);meeting.Submit("bo",audio,3);
+ Check(Wait([&]{return meeting.CaptionFor("bo").original=="clean";}),"initial meeting captions missing");
+ auto rows=meeting.CaptionCues();
+ Check(rows.size()==3&&rows[0].speaker=="self"&&rows[0].startMs==0,"unregistered audio entered the meeting timeline");
+
+ now+=5s;
+ for(const auto& [id,instance]:members)meeting.Submit(id,id=="alex"||id=="bo"?oldHalf:half,instance);
+ members.emplace("fin",7);meeting.SetMeetingRoster(members);
+ meeting.Submit("fin",audio,7); // Six active buffers must still be the maximum.
+ members.erase("bo");meeting.SetMeetingRoster(members);
+ Check(meeting.CaptionFor("bo").original.empty()&&meeting.CaptionFor("alex").original=="clean",
+       "departure retained old subtitles or erased another speaker");
+ meeting.Submit("bo",audio);meeting.Submit("bo",audio,3);
+ meeting.Submit("fin",audio,7);
+ Check(Wait([&]{return meeting.CaptionFor("fin").original=="clean";}),"seventh speaker never obtained a freed slot");
+
+ now+=2500ms;members["alex"]=8;meeting.SetMeetingRoster(members);
+ Check(meeting.CaptionFor("alex").original.empty()&&meeting.CaptionFor("self").original=="clean",
+       "same-ID replacement inherited a live subtitle or cleared another speaker");
+ meeting.Submit("alex",oldHalf,2); // Late frame from the retired connection.
+ meeting.Submit("alex",half,8);
+ meeting.Submit("self",half);
+ now+=2500ms;meeting.Submit("alex",half,8);
+ Check(Wait([&]{return meeting.CaptionFor("alex").original=="clean";}),"old and new PCM mixed across instances");
+ rows=meeting.CaptionCues();
+ Check(rows.size()==6&&rows[2].speaker=="bo"&&rows[3].speaker=="fin"&&rows[3].startMs==5000&&
+       rows[4].speaker=="self"&&rows[4].startMs==5000&&rows[5].speaker=="alex"&&rows[5].startMs==7500&&
+       meeting.CaptionSessionId()==sessionId,"roster change lost history, continuous PCM, six-speaker cap or capture time");
+
+ meeting.SetMeetingRoster({});
+ Check(meeting.CaptionFor("alex").original.empty(),"empty roster left live captions");
+ meeting.Enable(false);meeting.Enable(true);meeting.Submit("alex",audio);
+ meeting.SetMeetingRoster({{"self",1}});meeting.Submit("self",audio);
+ Check(Wait([&]{return meeting.CaptionFor("self").original=="clean";})&&meeting.CaptionCues().size()==7,
+       "capture restart bypassed empty roster or lost history");
+ meeting.Reset();meeting.Enable(true);meeting.Submit("ordinary",audio);
+ Check(Wait([&]{return meeting.CaptionFor("ordinary").original=="clean";})&&meeting.CaptionCues().size()==1,
+       "reset leaked meeting restrictions into an ordinary call");
+}
+
+void CheckLateMeetingCaptions(const AudioFrame& audio){
+ auto now=std::chrono::steady_clock::time_point{};
+ std::atomic<int> asr{0};
+ std::atomic<bool> releaseOld{false},releaseNew{false},translatingNew{false},finish{false};
+ SessionAi meeting([&](const std::wstring& route,const std::string& text,const auto&){
+  if(route==L"/transcribe"){
+   if(++asr==1){Wait([&]{return releaseOld.load();});return SessionAi::Reply{true,"old"};}
+   Wait([&]{return releaseNew.load();});return SessionAi::Reply{true,"new"};
+  }
+  if(text=="[alex] old")return SessionAi::Reply{true,"old translation"};
+  translatingNew=true;Wait([&]{return finish.load();});return SessionAi::Reply{true,"new translation"};
+ },[&]{return now;});
+ meeting.SetMeetingRoster({{"alex",1}});meeting.Enable(true);meeting.AutoTranslate("en");
+ meeting.Submit("alex",audio,1);
+ Check(Wait([&]{return asr.load()==1;}),"old recognition did not start");
+ now+=6s;meeting.SetMeetingRoster({{"alex",2}});meeting.Submit("alex",audio,2);
+ releaseOld=true;
+ Check(Wait([&]{return asr.load()==2;}),"replacement recognition did not start");
+ Check(meeting.CaptionFor("alex").original.empty()&&meeting.ArchiveText().find("[alex] old")!=std::string::npos,
+       "late recognition leaked onto replacement tile or disappeared from history");
+ releaseNew=true;
+ Check(Wait([&]{return translatingNew.load();}),"replacement translation did not start");
+ const auto during=meeting.CaptionFor("alex");
+ finish=true;
+ Check(during.original=="new"&&during.translated.empty(),"departed speaker's translation overwrote replacement");
+ Check(Wait([&]{return meeting.CaptionFor("alex").translated=="new translation";}),"replacement translation missing");
+ const auto rows=meeting.CaptionCues();
+ Check(rows.size()==2&&rows[0].startMs==0&&rows[0].translated=="old translation"&&
+       rows[1].startMs==6000&&rows[1].translated=="new translation","late translation changed the wrong history cue");
+}
+
 void CheckTranslationBudget(const AudioFrame& audio){
  SessionAi bounded([](const std::wstring& path,const auto&,const auto&){
   return SessionAi::Reply{true,path==L"/transcribe"?std::string("words"):std::string(40000,'t')};
@@ -115,6 +200,8 @@ int main(){try{
  CheckCueTiming(audio);
  CheckCueGaps(audio);
  CheckTranslationBudget(audio);
+ CheckMeetingRoster(audio);
+ CheckLateMeetingCaptions(audio);
  Check(ai.ArchiveText().empty(),"empty session produced an archive");
  ai.Submit("alex",audio);std::this_thread::sleep_for(20ms);Check(calls==0,"default-off uploaded audio");
  Check(!ai.Keywords()&&ai.Status()==AiMessage::NoTranscript,"empty keywords lacks guidance");
@@ -229,5 +316,5 @@ int main(){try{
  SessionAi silence([](const std::wstring&,const std::string&,const std::wstring&){return SessionAi::Reply{true,"   \n"};});
  silence.Enable(true);silence.Submit("silent",audio);Check(Wait([&]{return silence.Status()==AiMessage::Transcribing;}),"silence not handled");Check(silence.CaptionFor("silent").original.empty()&&silence.Text().find("[silent]")==std::string::npos,"silence produced caption");
  Check(silence.CaptionCues().empty(),"silence produced an export cue");
- std::cout<<"PASS: timed bilingual cues, overlap, gaps, bounded translation, WAV chunks, summaries, cancellation, session fencing and errors\n";return 0;
+ std::cout<<"PASS: meeting roster turnover, timed bilingual cues, overlap, gaps, bounded translation, WAV chunks, summaries, cancellation, session fencing and errors\n";return 0;
  }catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}}

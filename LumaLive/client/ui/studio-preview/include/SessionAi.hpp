@@ -40,7 +40,7 @@ public:
   std::lock_guard lock(mutex_);SetEnabledLocked(false);
   transcript_.clear();summary_.clear();translation_.clear();keywords_.clear();autoTranslation_.clear();
   cues_.clear();cueTranslationBytes_=0;++sessionId_;
-  origin_.reset();originSamples_=latestSamples_=0;
+  origin_.reset();originSamples_=latestSamples_=0;meetingRoster_.reset();
  }
  std::uint64_t CaptionSessionId(){std::lock_guard lock(mutex_);return sessionId_;}
  std::vector<SessionCue> CaptionCues(){
@@ -51,14 +51,33 @@ public:
   return copy;
  }
  bool Enabled(){std::lock_guard lock(mutex_);return enabled_;}
- void Submit(const std::string& speaker,const media::pipeline::AudioFrame& frame){
+ // No roster is the ordinary call mode. An explicitly empty roster admits nobody.
+ void SetMeetingRoster(const std::map<std::string,std::uint64_t>& members){
+  std::lock_guard lock(mutex_);
+  auto retired=[&](const auto& entry){
+   if(!meetingRoster_)return true;
+   const auto old=meetingRoster_->find(entry.first);
+   const auto current=members.find(entry.first);
+   return old==meetingRoster_->end()||current==members.end()||old->second!=current->second;
+  };
+  std::erase_if(buffers_,retired);
+  std::erase_if(captions_,retired);
+  meetingRoster_=members;
+ }
+ void Submit(const std::string& speaker,const media::pipeline::AudioFrame& frame,std::optional<std::uint64_t> instance=std::nullopt){
   std::lock_guard lock(mutex_);if(!enabled_)return;
+  if(meetingRoster_){
+   const auto member=meetingRoster_->find(speaker);
+   if(member==meetingRoster_->end()||(instance&&member->second!=*instance))return;
+  }else if(instance)return;
   if(frame.sample_rate!=48000||frame.channels!=1||frame.format!=media::pipeline::AudioSampleFormat::S16||frame.data.size()%2){status_=AiMessage::AudioFormat;return;}
   if(frame.data.empty()||frame.data.size()>ChunkBytes||(!buffers_.count(speaker)&&buffers_.size()>=6))return;
   const auto now=captureClock_();
   if(!origin_)origin_=now;
   const auto position=Position(now);
-  auto& block=buffers_.try_emplace(speaker,AudioBlock{position,{}}).first->second;
+  auto [it,added]=buffers_.try_emplace(speaker,AudioBlock{position,{}});
+  auto& block=it->second;
+  if(added)block.streamSerial=++nextStreamSerial_;
   // Tolerate capture jitter. A longer interruption starts a fresh block rather
   // than joining partial speech across a muted microphone or a disconnected peer.
   const auto expected=block.start+std::int64_t(block.pcm.size()/2);
@@ -69,6 +88,7 @@ public:
    if(jobs_.size()<8){
     Job job{generation_,false,speaker,Wave(block.pcm.substr(0,ChunkBytes))};
     job.startMs=block.start/48;
+    job.streamSerial=block.streamSerial;
     jobs_.push_back(std::move(job));wake_.notify_one();
    }else status_=AiMessage::Dropped;
    // Failed, silent and dropped chunks consume the same capture time as speech.
@@ -92,7 +112,9 @@ public:
 
  std::string ArchiveText(){std::lock_guard lock(mutex_);if(transcript_.empty()&&summary_.empty()&&translation_.empty()&&keywords_.empty()&&autoTranslation_.empty())return {};std::string result=transcript_;auto append=[&](const wchar_t* title,const std::string& value){if(!value.empty())result+="\r\n## "+UiUtf8(title)+"\r\n"+value+"\r\n";};append(UiLabel(L"\u6458\u8981\u4e0e\u5f85\u529e",L"Summary and actions"),summary_);append(UiLabel(L"\u7ffb\u8bd1",L"Translation"),translation_);append(UiLabel(L"\u5173\u952e\u8bcd",L"Keywords"),keywords_);append(UiLabel(L"\u81ea\u52a8\u7ffb\u8bd1",L"Automatic translation"),autoTranslation_);return result;}
 private:
- struct AudioBlock {std::int64_t start;std::string pcm;};
+ struct AudioBlock {std::int64_t start;std::string pcm;std::uint64_t streamSerial=0;};
+ std::optional<std::map<std::string,std::uint64_t>> meetingRoster_;
+ std::uint64_t nextStreamSerial_=0;
  std::int64_t Position(Clock::time_point now)const{
   return originSamples_+std::chrono::duration_cast<Samples>(now-*origin_).count();
  }
@@ -117,7 +139,13 @@ private:
  std::optional<Clock::time_point> origin_;
  std::int64_t originSamples_=0,latestSamples_=0;
  bool ReadyForText(){if(transcript_.empty()){status_=AiMessage::NoTranscript;return false;}if(summaryPending_||jobs_.size()>=8){status_=AiMessage::Busy;return false;}return true;}
- struct Job {std::uint64_t generation;bool summary;std::string speaker,body;std::string language;bool speech=false;bool keywords=false;std::uint64_t autoEpoch=0,captionSerial=0,speechEpoch=0;std::int64_t startMs=0;};
+ struct Job {std::uint64_t generation;bool summary;std::string speaker,body;std::string language;bool speech=false;bool keywords=false;std::uint64_t autoEpoch=0,captionSerial=0,speechEpoch=0,streamSerial=0;std::int64_t startMs=0;};
+ // Completed audio stays in history. Only its uninterrupted speaker stream can
+ // update or clear the live overlay, even when the same ID rejoins.
+ bool IsLiveStream(const Job& job)const{
+  const auto stream=buffers_.find(job.speaker);
+  return stream!=buffers_.end()&&stream->second.streamSerial==job.streamSerial;
+ }
  struct Handle{HINTERNET h{};~Handle(){if(h)WinHttpCloseHandle(h);}operator HINTERNET()const{return h;}};
  static Reply Http(const std::wstring& path,const std::string& body,const std::wstring& contentType){
   Handle session{WinHttpOpen(L"LumaLive/1",WINHTTP_ACCESS_TYPE_NO_PROXY,nullptr,nullptr,0)};
@@ -172,7 +200,7 @@ private:
     cueTranslationBytes_+=result.text.size()+2;
     cue.translated=result.text;
     auto caption=captions_.find(job.speaker);
-    if(caption!=captions_.end()&&caption->second.serial==job.captionSerial)
+    if(IsLiveStream(job)&&caption!=captions_.end()&&caption->second.serial==job.captionSerial)
      caption->second.text.translated=result.text;
     autoTranslation_+=result.text+"\r\n";
    }
@@ -180,15 +208,20 @@ private:
    else if(job.keywords){keywords_=result.text;status_=AiMessage::KeywordsReady;}
    else if(!job.language.empty()){translation_=result.text;status_=AiMessage::TranslationReady;}
    else if(job.summary){summary_=result.text;status_=AiMessage::SummaryReady;}
-   else if(result.text.find_first_not_of(" \r\n\t")==std::string::npos){captions_.erase(job.speaker);status_=AiMessage::Transcribing;}
+   else if(result.text.find_first_not_of(" \r\n\t")==std::string::npos){
+    if(IsLiveStream(job))captions_.erase(job.speaker);
+    status_=AiMessage::Transcribing;
+   }
    else if(transcript_.size()+job.speaker.size()+result.text.size()+6<=64000){
     transcript_+="["+job.speaker+"] "+result.text+"\r\n";
     cues_.push_back({job.startMs,job.startMs+5000,job.speaker,result.text,{}});
     const auto serial=cues_.size();
-    captions_[job.speaker]={{result.text,{}},Clock::now(),serial};status_=AiMessage::Transcribing;
+    if(IsLiveStream(job))captions_[job.speaker]={{result.text,{}},Clock::now(),serial};
+    status_=AiMessage::Transcribing;
     if(!autoLanguage_.empty()){
      if(jobs_.size()<8){
       Job translation{generation_,true,job.speaker,"["+job.speaker+"] "+result.text};
+      translation.streamSerial=job.streamSerial;
       translation.captionSerial=serial;translation.language=autoLanguage_;translation.autoEpoch=autoEpoch_;
       jobs_.push_back(std::move(translation));wake_.notify_one();
      }else status_=AiMessage::Dropped;

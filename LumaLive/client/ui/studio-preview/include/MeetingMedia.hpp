@@ -12,7 +12,7 @@ class MeetingMedia {
 public:
  using Video=media::pipeline::VideoFrame;using Audio=media::pipeline::AudioFrame;
  using Message=MeetingSession::Message;using Type=MeetingSession::Type;
- struct Callbacks{std::function<void(const std::string&,Video)> video;std::function<void(const std::string&,Audio)> audio;};
+ struct Callbacks{std::function<void(const std::string&,Video)> video;std::function<void(const std::string&,std::uint64_t,Audio)> audio;};
  ~MeetingMedia(){Leave();}
  MeetingSession& Session(){return session_;}
  const std::string& Error()const{return error_;}
@@ -114,7 +114,7 @@ private:
   cb.on_connection_state=[this,id,generation](const std::string& state){Message m;m.value=state;Queue({id,generation,2,m});};
   auto video=callbacks_.video;auto audio=callbacks_.audio;
   cb.on_remote_video=[id,weak,video](Video frame){if(auto p=weak.lock();p&&p->active&&p->video&&video)video(id,std::move(frame));};
-  cb.on_remote_audio=[this,id,weak,audio](Audio frame){if(auto p=weak.lock();p&&p->active&&p->audio){mixer_.Push(id,frame);if(audio)audio(id,std::move(frame));}};return cb;
+  cb.on_remote_audio=[this,id,weak,audio](Audio frame){if(auto p=weak.lock();p&&p->active&&p->audio){mixer_.Push(id,frame);if(audio)audio(id,p->instance,std::move(frame));}};return cb;
  }
  bool AddIce(Link& link,const Message& m){try{size_t used=0;int line=std::stoi(m.value,&used);return used==m.value.size()&&line>=0&&link.rtc->AddRemoteIceCandidate(m.candidate_mid,line,m.candidate);}catch(...){return false;}}
  void Close(Link& link){link.active=false;if(link.rtc)link.rtc->Close();}

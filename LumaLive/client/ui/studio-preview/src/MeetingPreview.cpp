@@ -105,7 +105,9 @@ class MeetingWindow : public HostedMeeting {
   if((id==Camera||id==Microphone||id==Screen||id==Leave||id==End||id==Remove)&&!joined)return;
   if((id==Create||id==Join)&&(joined||meeting_.Session().GetState()==MeetingSession::State::Joining))return;
   if(id==Create||id==Join){if(embedded_&&!SendMessageW(GetParent(window_),RequestMeetingMedia,0,0)){status_=UiLabel(L"\u8bf7\u5148\u79bb\u5f00\u901a\u8bdd\u623f\u95f4\uff0c\u518d\u52a0\u5165\u4f1a\u8bae",L"Leave the call room before joining a meeting.");return;}ai_.session.Reset();stopInputs();meeting_.Leave();{std::lock_guard lock(frameMutex_);frames_.clear();levels_.clear();}activeSpeaker_.clear();speakerSelection_.Reset();auto host=utf8(value(Server));auto at=host.rfind(':');int port=9000;if(at!=std::string::npos){try{size_t used=0;auto text=host.substr(at+1);port=std::stoi(text,&used);if(used!=text.size())port=0;}catch(...){port=0;}host.resize(at);}if(port<1||port>65535){status_=UiLabel(L"服务器端口无效，请输入 1–65535",L"Invalid server port. Enter a number from 1 to 65535.");return;}
-   self_=utf8(value(Identity));MeetingMedia::Callbacks cb;cb.video=[this](const std::string& peer,VideoFrame f){frame(peer,std::move(f));};cb.audio=[this](const std::string& peer,AudioFrame f){level(peer,f);ai_.session.Submit(peer,f);};
+   captionMembers_.clear();
+   ai_.session.SetMeetingRoster(captionMembers_);
+   self_=utf8(value(Identity));MeetingMedia::Callbacks cb;cb.video=[this](const std::string& peer,VideoFrame f){frame(peer,std::move(f));};cb.audio=[this](const std::string& peer,std::uint64_t instance,AudioFrame f){level(peer,f);ai_.session.Submit(peer,f,instance);};
    if(!meeting_.Start(host,static_cast<std::uint16_t>(port),utf8(value(Room)),self_,id==Create,std::move(cb)))status_=UiLabel(L"无法加入会议，请检查会议号、显示名称和连接设置。",L"Cannot join. Check the meeting ID, display name and connection settings.");else status_=UiLabel(L"正在连接会议…",L"Connecting to meeting...");
   }else if(id==Leave){if(meeting_.Session().IsHost()){requestConfirmation(Pending::Leave);return;}stopInputs();meeting_.Leave();status_=UiLabel(L"已离开会议",L"You left the meeting");}
   else if(id==End){if(meeting_.Session().IsHost())requestConfirmation(Pending::End);}
@@ -115,7 +117,26 @@ class MeetingWindow : public HostedMeeting {
   else if(id==Screen){if(screen_.IsCapturing()){screen_.Stop();meeting_.SetVideo("off");}else{capture_->StopCamera();meeting_.SetVideo("off");if(screen_.Start([this](VideoFrame f){frame(self_,f);meeting_.VideoFrame(f);}))meeting_.SetVideo("screen");else status_=UiLabel(L"屏幕共享已中断，请重新开启。",L"Screen sharing stopped. Start it again to reconnect.");}}
   else if(id==Microphone){if(capture_->IsMicrophoneCapturing()){capture_->StopMicrophone();meeting_.SetMicrophone(false);}else{auto chosen=SendMessageW(control(MicDevice),CB_GETCURSEL,0,0);if(chosen<0||size_t(chosen)>=mics_.size()){status_=UiLabel(L"未找到麦克风，请连接后刷新设备",L"No microphone found. Connect one and refresh devices.");return;}media::AudioCaptureConfig cfg;cfg.device_id=mics_[chosen].id;cfg.channels=1;auto result=capture_->StartMicrophone(cfg,[this](AudioFrame f){level(self_,f);ai_.session.Submit(self_,f);meeting_.AudioFrame(f);});if(result.IsOk())meeting_.SetMicrophone(true);else status_=UiLabel(L"无法开启设备，请检查设备连接和系统权限。",L"Cannot start the device. Check its connection and system permissions.");}}
  }
+ // Member identifiers can be reused between two polls. Match the signaling
+ // instance too, even when every visible name and slot stayed the same.
+ std::map<std::string,std::uint64_t> captionMembers_;
+ void syncCaptionMembers(bool joined){
+  if(!joined){
+   if(captionMembers_.empty())return;
+   captionMembers_.clear();
+  }else{
+   const auto& members=meeting_.Session().Members();
+   if(std::equal(members.begin(),members.end(),captionMembers_.begin(),captionMembers_.end(),
+       [](const auto& member,const auto& known){
+        return member.first==known.first&&member.second.instance==known.second;
+       }))return;
+   captionMembers_.clear();
+   for(const auto& [id,member]:members)captionMembers_.emplace(id,member.instance);
+  }
+  ai_.session.SetMeetingRoster(captionMembers_);
+ }
  void poll(){meeting_.Poll();updateSpeaker();const auto state=meeting_.Session().GetState();const bool joined=state==MeetingSession::State::Joined;playing_=joined;
+  syncCaptionMembers(joined);
   if(!joined&&(capture_->IsCameraCapturing()||capture_->IsMicrophoneCapturing()||screen_.IsCapturing()))stopInputs();
   if(joined){const auto& self=meeting_.Session().Members().at(self_);if(self.video=="camera"&&!capture_->IsCameraCapturing()){meeting_.SetVideo("off");status_=UiLabel(L"摄像头已中断，请重新开启",L"Camera disconnected. Turn it on again to reconnect.");}if(self.video=="screen"&&!screen_.IsCapturing()){meeting_.SetVideo("off");status_=UiLabel(L"屏幕共享已中断，请重新开启。",L"Screen sharing stopped. Start it again to reconnect.");}if(self.microphone&&!capture_->IsMicrophoneCapturing()){meeting_.SetMicrophone(false);status_=UiLabel(L"麦克风已中断，请重新开启",L"Microphone disconnected. Turn it on again to reconnect.");}}
   if(state==MeetingSession::State::Failed)status_=UiLabel(L"连接失败，请检查连接设置后重新加入。",L"Connection failed. Check connection settings and join again.");else if(state==MeetingSession::State::Ended)status_=UiLabel(L"会议已结束",L"The meeting has ended");else if(state==MeetingSession::State::Removed)status_=UiLabel(L"主持人已将你移出会议",L"The host removed you from the meeting");if(!meeting_.Error().empty())status_=UiLabel(L"媒体连接出现问题，请尝试重连。",L"There is a media connection problem. Try reconnecting.");if(audioError_.exchange(false))status_=UiLabel(L"扬声器输出不可用",L"Speaker output is unavailable");
