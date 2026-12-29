@@ -55,6 +55,10 @@ set_tests_properties(luma_preview_call_tests PROPERTIES TIMEOUT 60)
 
 # Manual local trial and two-process UI verification only. Never shipped in the client.
 if(LUMA_PREVIEW_STANDALONE)
+  # Explicit local diagnostic only. Never run against a live endpoint from CTest.
+  add_executable(luma_account_connection_probe EXCLUDE_FROM_ALL tests/LocalAccountConnectionProbe.cpp)
+  target_link_libraries(luma_account_connection_probe PRIVATE luma_client_account)
+  target_compile_options(luma_account_connection_probe PRIVATE /utf-8)
   add_executable(luma_contact_pair_fixture EXCLUDE_FROM_ALL tests/ContactPairFixture.cpp)
   target_compile_options(luma_contact_pair_fixture PRIVATE /utf-8)
   target_link_libraries(luma_contact_pair_fixture PRIVATE luma_client_account luma_auth luma_signaling ws2_32)
