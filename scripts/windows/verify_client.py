@@ -168,6 +168,7 @@ def main(argv=None):
         run("accessibility", [str(binary / "luma_ui_accessibility_tests.exe")], 20)
         run("transcript-view", [str(binary / "luma_transcript_view_tests.exe")], 20)
         run("provider-settings", [str(binary / "luma_ai_provider_settings_tests.exe")], 30)
+        run("session-export-folders", [str(binary / "luma_session_export_folders_tests.exe")], 10)
         run("session-archive", [str(binary / "luma_session_archive_tests.exe")], 30)
         run("archive-search", [str(binary / "luma_session_archive_search_tests.exe")], 20)
         run("service-health", [str(binary / "luma_ai_service_health_tests.exe")], 20)

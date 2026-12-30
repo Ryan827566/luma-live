@@ -145,6 +145,7 @@ class ReportTests(unittest.TestCase):
         # including arguments, ordering, report destinations and hard timeouts.
         additions = {
             'auth-client': '''run("auth-contact-call", [str(binary / "luma_contact_call_tests.exe")], 45)''',
+            'provider-settings': '''run("session-export-folders", [str(binary / "luma_session_export_folders_tests.exe")], 10)''',
             'native-ai': '''run("native-ai-response-boundaries",
                 [sys.executable, "-B", "LumaLive/server/ai-gateway/python/test_native_response_boundaries.py",
                  str(binary / "luma_session_ai_gateway_tests.exe"), "--report",
@@ -158,7 +159,7 @@ class ReportTests(unittest.TestCase):
             extra = additions.get(call.args[0].value)
             if extra:
                 expected.append(ast.dump(ast.parse(extra, mode='eval').body, include_attributes=False))
-        self.assertEqual(len(expected), 29)
+        self.assertEqual(len(expected), 30)
         self.assertEqual(expected, [ast.dump(c, include_attributes=False) for c in calls(ARGS.verify)])
 
 class DiagnosticTests(unittest.TestCase):

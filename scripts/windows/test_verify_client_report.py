@@ -57,10 +57,10 @@ class ReportTests(unittest.TestCase):
 
     def assert_completed_checks(self, child, current):
         checks = current["checks"]
-        self.assertEqual(len(checks), 29)
+        self.assertEqual(len(checks), 30)
         self.assertEqual(child.call_count, len(checks))
         names = [check["name"] for check in checks]
-        for name in ("auth-contact-call", "native-ai-response-boundaries"):
+        for name in ("auth-contact-call", "session-export-folders", "native-ai-response-boundaries"):
             self.assertEqual(names.count(name), 1, name)
         self.assertTrue(all(c["status"] == "passed" and c["exit_code"] == 0 for c in checks))
 
