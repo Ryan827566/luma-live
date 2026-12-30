@@ -579,7 +579,18 @@ struct AccountPanel::Impl {
     void PhoneEdited(){
         if(!busy&&!state.authenticated&&page==Page::Login&&section==1&&smsCode&&LoginPhoneNumber()!=phoneNumber)ResetSmsCode();
     }
-    void Entrance(Page next){page=next;section=0;showMfa=false;showMethods=false;resetCode=false;smsCode=false;phoneChallenge.clear();Notice(L"");Configure();SetFocus(fields[0]);}
+    void Entrance(Page next){
+        // Only these two forms share a username/email field. Other pages reuse the same edit controls.
+        const bool keepIdentity=!state.authenticated&&
+            ((page==Page::Login&&section==0&&next==Page::Recovery)||
+             (page==Page::Recovery&&!resetCode&&next==Page::Login));
+        const auto identity=keepIdentity?Text(fields[0]):std::wstring{};
+        page=next;section=0;showMfa=false;showMethods=false;resetCode=false;smsCode=false;phoneChallenge.clear();
+        Notice(L"");Configure();
+        if(!identity.empty())SetWindowTextW(fields[0],identity.c_str());
+        SetFocus(fields[0]);
+        if(!identity.empty())SendMessageW(fields[0],EM_SETSEL,0,-1);
+    }
     bool CancelPending(){
         if(pending==Action::None){if(!state.authenticated&&!busy&&page!=Page::Login){Entrance(Page::Login);return true;}return false;}
         const auto previous=pending;pending=Action::None;pendingDevice.clear();

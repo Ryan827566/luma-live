@@ -64,6 +64,7 @@ parser.add_argument('binary', type=Path)
 parser.add_argument('--real-sms-resend', action='store_true',
                     help='Wait at least 61 real seconds and verify successful SMS resend after an MFA challenge')
 args=parser.parse_args()
+if not __debug__:parser.error('Run with assertions enabled')
 binary=args.binary.resolve()
 resend_report=Path(__file__).resolve().parents[2]/'output/account-ui-sms-resend.json'
 resend_evidence={}
@@ -98,28 +99,56 @@ process=subprocess.Popen([str(binary),'--account'],env=env,startupinfo=startup)
 root=None
 ui_passed=False
 try:
+    def owned(h):
+        pid=w.DWORD()
+        return bool(h and u.GetWindowThreadProcessId(h,c.byref(pid)) and pid.value==process.pid and process.poll() is None)
     def find():
+        assert process.poll() is None, 'Studio exited before opening the account page'
         found=[]
         @cb
         def visit(h,_):
-            pid=w.DWORD();u.GetWindowThreadProcessId(h,c.byref(pid))
-            if pid.value==process.pid and u.GetDlgItem(h,129):found.append(h)
+            if owned(h) and u.GetDlgItem(h,129):found.append(h)
             return True
         u.EnumWindows(visit,0);return found[0] if found else None
-    root=wait(find)
-    panel=wait(lambda:u.FindWindowExW(root,None,'LumaAccountPage',None))
+    def account_windows():
+        root=wait(find)
+        panel=wait(lambda:u.FindWindowExW(root,None,'LumaAccountPage',None))
+        assert owned(root) and owned(panel)
+        return root,panel
+    root,panel=account_windows()
     scale=u.GetDpiForWindow(root)/96
     initial=w.RECT();u.GetWindowRect(root,c.byref(initial))
     assert (initial.right-initial.left,initial.bottom-initial.top)==(round(560*scale),round(560*scale)), 'Sign-in default is not the compact Codex-style size'
     limits=MinMaxInfo();u.SendMessageW(root,0x24,0,c.addressof(limits))
     assert (limits.min_track.x,limits.min_track.y)==(round(480*scale),round(560*scale)), 'Sign-in minimum is incorrect'
     assert limits.min_track.x<=limits.max_track.x<=round(960*scale) and limits.min_track.y<=limits.max_track.y<=round(800*scale), 'Sign-in maximum is not bounded to the desktop'
-    def control(i):return u.GetDlgItem(panel,i)
-    def click(i):u.SendMessageW(panel,0x111,i,0)
+    def control(i):
+        h=u.GetDlgItem(panel,i)
+        assert not h or owned(h), ('Foreign account control',i)
+        return h
+    def click(i):
+        assert owned(panel)
+        u.SendMessageW(panel,0x111,i,0)
     def select_mode(index):
         u.SendMessageW(control(2165),0x14E,index,0);u.SendMessageW(panel,0x111,(1<<16)|2165,0)
     def fields(*values):
         for i,value in enumerate(values):put(control(2120+i),value)
+    def entrance_values(identity=''):
+        # These six edits are reused, including the hidden password, MFA and reset fields.
+        for i in range(2120,2126):
+            h=control(i)
+            assert h
+            if i==2120 and identity:
+                assert visible(h) and text(h)==identity, 'Wrong username or email after navigation'
+                units=len(identity.encode('utf-16-le'))//2
+                assert u.SendMessageW(h,0xB0,0,0)==units<<16, 'Identity was not selected for replacement'
+            else:
+                assert u.SendMessageW(h,0x0E,0,0)==0, ('Unexpected retained input',i)  # WM_GETTEXTLENGTH
+    def password_entry(identity=''):
+        assert visible(control(2160)) and text(control(2160))=='Sign in'
+        assert visible(control(2120)) and visible(control(2121)) and not visible(control(2122))
+        assert u.SendMessageW(control(2121),0xD2,0,0)!=0, 'Password masking was not restored'
+        entrance_values(identity)
     def country(iso,prefix):
         combo=control(2177)
         assert combo and visible(combo),'SMS country selector is missing'
@@ -278,9 +307,40 @@ try:
     for hidden in (2170,2171,2172,2174,2175,2176):click(hidden)
     sms_state()
     click(2173);assert not visible(control(2122)) and not visible(control(2177));entrance_sizes()
-    click(2171);entrance_sizes();assert not visible(control(2121)) and not visible(control(2122)), 'Recovery exposed later steps before request'
+    # No request is submitted. Only the currently edited identity may cross this boundary.
+    for initial_id,edited_id,escape in (('first.user','edited@example.invalid',False),
+                                       ('edited@example.invalid','second.user',True),
+                                       ('second.user','',False)):
+        click(2176);click(2174)
+        assert visible(control(2122)) and visible(control(2171))
+        fields(initial_id,'temporary password','temporary factor')
+        click(2168)
+        assert [text(control(i)) for i in range(2120,2123)]==[initial_id,'temporary password','temporary factor']
+        click(2171)
+        assert visible(control(2161)) and visible(control(2172)) and visible(control(2175))
+        assert not visible(control(2121)) and not visible(control(2122)), 'Recovery exposed later steps before request'
+        entrance_values(initial_id)
+        put(control(2120),edited_id)
+        assert text(control(2120))==edited_id
+        if escape:
+            assert u.PostMessageW(control(2120),0x100,0x1B,0)  # Escape through Studio's message loop
+            wait(lambda:visible(control(2171)))
+            # The link is shown during Configure(), before focus and selection
+            # are restored. Wait for the UI thread to finish dispatching Esc.
+            u.SendMessageW(panel,0,0,0)  # WM_NULL
+        else:
+            click(2172)
+        password_entry(edited_id)
+    fields('reset.user','temporary password')
+    click(2171);entrance_sizes();entrance_values('reset.user')
     click(2175);assert not visible(control(2120));entrance_sizes()
-    click(2172);click(2170);entrance_sizes();assert text(control(2160))=='Register';assert not visible(control(2122));password_visibility(3,4)
+    assert all(visible(control(i)) for i in (2121,2122,2123))
+    entrance_values()
+    fields('','unused reset code','new password','new password')
+    click(2172);password_entry()
+    fields('registration.user','temporary password')
+    click(2170);entrance_sizes();assert text(control(2160))=='Register';assert not visible(control(2122));password_visibility(3,4)
+    entrance_values()
     fields('x','ui@example.com','','secure ui password','secure ui password');click(2160);done('3–32');entrance_sizes()
     fields('ui.person','invalid-email','','secure ui password','secure ui password');click(2160);done('valid email');entrance_sizes()
     fields('ui.person','ui@example.com','','short','short');click(2160);done('too short');entrance_sizes()
@@ -291,7 +351,7 @@ try:
     fields('ui.person','ui@example.com','','secure ui password','secure ui password');click(2160);done('Your account is ready')
     click(2170);fields('ui.person','ui@example.com','','secure ui password','secure ui password');click(2160);done('username or email is registered');entrance_sizes()
     click(2172)
-    assert text(control(2121))=='','Password was retained after registration'
+    password_entry()
     click(2160);done('required')
     fields('ui.person','wrong password','');click(2160);done('incorrect');entrance_sizes()
     fields('ui.person','secure ui password','')
@@ -463,6 +523,7 @@ try:
     assert not u.GetWindowLongW(control(2164),-16)&0x200000, 'Short profile retained the activity scrollbar'
     at_sizes(short_details)
     click(2100);click(2161);done('signed out');assert text(control(2100))=='Sign in'
+    password_entry()
     assert user_id not in text(control(2164)), 'Signed-out details retained the previous user ID'
     signedout=w.RECT();u.GetWindowRect(root,c.byref(signedout))
     assert (signedout.right-signedout.left,signedout.bottom-signedout.top)==(round(560*scale),round(560*scale)), 'Logout did not restore entrance dimensions'
@@ -473,26 +534,30 @@ try:
     fields('secure ui password','changed password','changed password');click(2160);done('Password updated')
     assert text(control(2100))=='Sign in'
     assert user_id not in text(control(2164)), 'Invalidated session retained the previous user ID'
+    password_entry()
     fields('ui.person','secure ui password','');click(2160);done('incorrect')
     fields('ui.person','changed password','');click(2160);done('signed in')
     click(2161);done('signed out')
     click(2171);entrance_sizes();fields('ui.person');click(2161);done('check your email');entrance_sizes()
     assert visible(control(2121)) and visible(control(2122)) and visible(control(2123)), 'Successful reset request did not reveal reset fields'
+    entrance_values()
     password_visibility(2,3)
     reset_code=mailbox('password_reset')
 
     # A fresh client restores only the successful endpoint, without remembered credentials.
     saved=settings_path.read_bytes()
     assert b'ui.person' not in saved and b'secure ui password' not in saved
+    assert owned(root)
     u.PostMessageW(root,0x10,0,0);process.wait(timeout=10);root=None
     process=subprocess.Popen([str(binary),'--account'],env=env,startupinfo=startup)
-    root=wait(find);panel=wait(lambda:u.FindWindowExW(root,None,'LumaAccountPage',None))
+    root,panel=account_windows()
     wait(lambda:control(2100) and text(control(2100))=='Sign in')
     assert text(control(2120))=='' and text(control(2121))==''
     click(2103)
     assert text(control(2120))=='' and text(control(2121))=='' and text(control(2160))=='Sign in', 'Hidden connection command exposed service fields'
     # Complete recovery in a different client; consumed reset tokens cannot be reused.
     click(2171);click(2175);fields('',reset_code,'recovered password','recovered password');click(2160);done('Password updated')
+    password_entry()
     click(2171);click(2175);fields('',reset_code,'other password','other password');click(2160);done('invalid or expired')
     click(2172);fields('ui.person','recovered password','');click(2160);done('signed in')
     click(2103);fields('invalid address',str(port));click(2160);done('IPv4')
@@ -510,22 +575,23 @@ try:
     click(2162);click(2166);done('account has been deleted')
     fields('ui.person','recovered password','');click(2160);done('incorrect')
     assert settings_path.read_bytes()==saved, 'Authentication modified service configuration'
+    assert owned(root)
     u.PostMessageW(root,0x10,0,0);process.wait(timeout=10);root=None
     settings_path.write_text('malformed settings',encoding='utf-8')
     process=subprocess.Popen([str(binary),'--account'],env=env,startupinfo=startup)
-    root=wait(find);panel=wait(lambda:u.FindWindowExW(root,None,'LumaAccountPage',None))
+    root,panel=account_windows()
     wait(lambda:control(2163) and text(control(2163)))
     click(2103)
     assert text(control(2120))=='' and text(control(2121))=='' and not visible(control(2103)), 'Invalid configuration exposed a connection editor'
     assert settings_path.read_text(encoding='utf-8')=='malformed settings', 'Loading overwrote invalid settings'
     print('PASS: account UI, authenticated page/confirmation layouts at compact and desktop-limited wide sizes',
           (min(round(1440*scale),u.GetSystemMetrics(59)),min(round(900*scale),u.GetSystemMetrics(60))),
-          'minimal signed-out entrance, progressive MFA/recovery, hidden command rejection, form results, short/long detail scrolling, delivery failure, email/phone verification, SMS sign-in, password change, cross-client recovery, deletion, keyboard and preconfigured endpoint persistence')
+          'minimal signed-out entrance, recovery identity on Back/Escape, secret clearing, progressive MFA/recovery, hidden command rejection, form results, short/long detail scrolling, delivery failure, email/phone verification, SMS sign-in, password change, cross-client recovery, deletion, keyboard and preconfigured endpoint persistence')
     ui_passed=True
 finally:
     cleanup_complete=False
     try:
-        if root:u.PostMessageW(root,0x10,0,0)
+        if owned(root):u.PostMessageW(root,0x10,0,0)
         try:process.wait(timeout=10)
         except subprocess.TimeoutExpired:process.terminate();process.wait();raise
         server.communicate('\n',timeout=10)
