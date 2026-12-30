@@ -7,13 +7,13 @@
 #include "LocalAiService.hpp"
 #include "SessionArchive.hpp"
 #include "SessionArchiveSearch.hpp"
+#include "SessionExportFolders.hpp"
 #include <array>
 #include <chrono>
 #include <functional>
 #include "UiTheme.hpp"
 #include "UiAccessibility.hpp"
 #include <mmsystem.h>
-#include <shlobj.h>
 #include <optional>
 #include <thread>
 #include <mutex>
@@ -53,7 +53,7 @@ public:
   extra_[43]=add(L"EDIT",L"",WS_TABSTOP|WS_BORDER|ES_AUTOHSCROLL,43);
   extra_[44]=add(L"BUTTON",UiLabel(L"导出记录",L"Export record"),WS_TABSTOP,44);
   extra_[45]=add(L"EDIT",L"",WS_TABSTOP|ES_MULTILINE|ES_READONLY,45);
-  extra_[46]=add(L"STATIC",UiLabel(L"导出文件夹 · 纯文本记录",L"Export folder · Plain-text records"),0,46);
+  extra_[46]=add(L"STATIC",UiLabel(L"导出文件夹 · Markdown",L"Export folder · Markdown"),0,46);
   extra_[47]=add(L"EDIT",L"",WS_TABSTOP|WS_BORDER|ES_AUTOHSCROLL,47);
   extra_[48]=add(L"BUTTON",UiLabel(L"搜索",L"Search"),WS_TABSTOP,48);
   extra_[49]=add(L"BUTTON",UiLabel(L"清除",L"Clear"),WS_TABSTOP,49);
@@ -63,8 +63,8 @@ public:
   extra_[53]=add(L"BUTTON",UiLabel(L"下一处",L"Next"),WS_TABSTOP,53);
   extra_[54]=add(L"BUTTON",UiLabel(L"回到最新",L"Latest"),WS_TABSTOP,54);
   extra_[55]=add(L"STATIC",L"",SS_CENTERIMAGE|SS_NOPREFIX|SS_ENDELLIPSIS,55);
-  extra_[56]=add(L"BUTTON",UiLabel(L"导出字幕",L"Export VTT"),WS_TABSTOP,56);
-  extra_[57]=add(L"EDIT",CaptionFolder,WS_TABSTOP|WS_BORDER|ES_AUTOHSCROLL,57);
+  extra_[56]=add(L"BUTTON",UiLabel(L"导出字幕",L"Export captions"),WS_TABSTOP,56);
+  extra_[57]=add(L"EDIT",DefaultCaptionExportFolder().c_str(),WS_TABSTOP|WS_BORDER|ES_AUTOHSCROLL,57);
   extra_[58]=add(L"BUTTON",UiLabel(L"导出",L"Export"),WS_TABSTOP,58);
   extra_[59]=add(L"BUTTON",UiLabel(L"取消",L"Cancel"),WS_TABSTOP,59);
   extra_[60]=add(L"EDIT",L"",WS_TABSTOP|ES_READONLY|ES_MULTILINE|ES_AUTOHSCROLL|ES_AUTOVSCROLL,60);
@@ -83,10 +83,9 @@ public:
   SendMessageW(extra_[43],EM_SETLIMITTEXT,32760,0);
   SetAccessibleName(extra_[43],UiLabel(L"导出文件夹",L"Export folder"));
   SetAccessibleName(extra_[45],UiLabel(L"导出结果与文件路径",L"Export result and file path"));
-  PWSTR documents=nullptr;
-  if(SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Documents,KF_FLAG_DONT_VERIFY,nullptr,&documents)))
-   SetWindowTextW(extra_[43],(std::filesystem::path(documents)/L"LumaLive"/L"Exports").c_str());
-  CoTaskMemFree(documents);
+  SetWindowTextW(extra_[43],DefaultRecordExportFolder().c_str());
+  const auto folderHint=UiLabel(L"输入本地文件夹的完整路径",L"Enter a full local folder path");
+  for(int id:{43,57})SendMessageW(extra_[id],EM_SETCUEBANNER,TRUE,reinterpret_cast<LPARAM>(folderHint));
   SetWindowTextW(extra_[45],UiLabel(L"导出所选记录为 Markdown 文件，保留原记录，不覆盖已有文件。",L"Export the selected record as Markdown. Originals are kept; existing files are never replaced."));
   extra_[28]=add(L"BUTTON",UiLabel(L"\u68c0\u67e5\u672c\u5730\u670d\u52a1",L"Check local service"),WS_TABSTOP,28);
   extra_[36]=add(L"BUTTON",UiLabel(L"\u5220\u9664\u8bb0\u5f55",L"Delete record"),WS_TABSTOP,36);
@@ -159,7 +158,6 @@ private:
   if(bool(IsWindowEnabled(extra_[28]))!=enabled)EnableWindow(extra_[28],enabled);
   if(message&&shownHealth_!=message){shownHealth_=message;SetWindowTextW(extra_[29],message);if(page_==13)Layout();}
  }
- static constexpr auto CaptionFolder=L"D:\\LumaLive\\Subtitles";
  struct CaptionWrite{
   std::mutex mutex;
   bool done=false;
@@ -173,7 +171,7 @@ private:
   // A confirmed write owns its snapshot. Never deliver a late result to another view.
   captionWrite_.reset();captionSession_.reset();captionForm_=false;
   SendMessageW(extra_[61],BM_SETCHECK,BST_UNCHECKED,0);
-  SetWindowTextW(extra_[57],CaptionFolder);
+  SetWindowTextW(extra_[57],DefaultCaptionExportFolder().c_str());
   SetWindowTextW(extra_[60],L"");
   return true;
  }
@@ -495,8 +493,9 @@ if(id>=11&&id<=13){SwitchPage(id);return true;}if(id==18){SwitchPage(11);return 
    position(extra_[60],margin+72,height-46,contentWidth-72,40);
   }else{
    position(extra_[14],margin,height-58,120,36);
-   position(extra_[56],margin+128,height-58,120,36);
-   position(extra_[captionNotice?60:15],margin+256,height-62,contentWidth-256,48);
+   constexpr int captionWidth=144,noticeOffset=128+captionWidth+8;
+   position(extra_[56],margin+128,height-58,captionWidth,36);
+   position(extra_[captionNotice?60:15],margin+noticeOffset,height-62,contentWidth-noticeOffset,48);
   }
   HWND actions[]={toggle_,summary_,keywords_,speak_,language_,translate_,autoTranslate_,stopSpeech_};
   int noteHeight=64,minCell=180;

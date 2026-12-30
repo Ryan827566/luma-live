@@ -193,6 +193,13 @@ target_compile_features(luma_ai_provider_settings_tests PRIVATE cxx_std_20)
 target_compile_options(luma_ai_provider_settings_tests PRIVATE /utf-8)
 target_link_libraries(luma_ai_provider_settings_tests PRIVATE crypt32 winhttp ole32)
 add_test(NAME luma_ai_provider_settings_tests COMMAND luma_ai_provider_settings_tests)
+add_executable(luma_session_export_folders_tests tests/SessionExportFoldersTests.cpp)
+target_include_directories(luma_session_export_folders_tests PRIVATE include)
+target_compile_features(luma_session_export_folders_tests PRIVATE cxx_std_20)
+target_compile_options(luma_session_export_folders_tests PRIVATE /utf-8)
+add_test(NAME luma_session_export_folders_tests COMMAND luma_session_export_folders_tests)
+set_tests_properties(luma_session_export_folders_tests PROPERTIES TIMEOUT 10)
+
 add_executable(luma_session_archive_tests tests/SessionArchiveTests.cpp)
 target_include_directories(luma_session_archive_tests PRIVATE include)
 target_compile_features(luma_session_archive_tests PRIVATE cxx_std_20)
@@ -257,7 +264,7 @@ if(LUMA_PREVIEW_STANDALONE)
     luma_studio luma_signaling_server luma_meeting_ui_fixture luma_meeting_render_tests
     luma_session_ai_tests luma_session_ai_gateway_tests luma_caption_overlay_tests
     luma_ui_locale_tests luma_ui_accessibility_tests luma_transcript_view_tests luma_transcript_panel_tests
-    luma_ai_provider_settings_tests luma_session_archive_tests luma_session_archive_search_tests
+    luma_ai_provider_settings_tests luma_session_export_folders_tests luma_session_archive_tests luma_session_archive_search_tests
     luma_ai_service_health_tests luma_local_ai_service_tests)
 endif()
 

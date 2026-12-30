@@ -30,6 +30,8 @@ LAUNCHERS = {'call': SCRIPT.with_name('Try-Caption-Export.cmd'),
 SAMPLE_COMMAND = SCRIPT.with_name('Try-Transcript-Find.cmd')
 PREFIX = owned.PREFIX + 'CaptionExport.'
 TIMEOUT = 110
+HISTORY_FOLDER, HISTORY_LABEL = 43, 46
+DEFAULT_CAPTION_FOLDER = r'D:\LumaLive\Subtitles'
 OPEN, FOLDER, EXPORT, CANCEL, NOTICE, SRT = range(56, 62)
 BM_GETCHECK = 0xF0
 WM_COMMAND = 0x111
@@ -95,9 +97,10 @@ def caption_hashes(work):
 
 
 class CaptionPanel:
-    def __init__(self, root, context):
+    def __init__(self, root, context, work):
         self.panel = ui.wait(lambda: transcript.visible_panel(root))
         self.context = context
+        self.work = work
 
     def control(self, i):
         handle = u.GetDlgItem(self.panel, i)
@@ -110,6 +113,10 @@ class CaptionPanel:
     def click(self, i):
         h = self.control(i)
         assert self.visible(i) and u.IsWindowEnabled(h)
+        if i == EXPORT:
+            # Never submit the displayed default or a path outside this run.
+            target = Path(ui.text(self.control(FOLDER)))
+            assert self.work in target.parents and target.resolve() == target
         ui.message(h, 0xF5)  # BM_CLICK
 
     def notice(self):
@@ -129,9 +136,12 @@ class CaptionPanel:
         assert 'plain text' in hint and self.context in hint
         assert ('.srt' if srt else '.vtt') in hint and ('.vtt' if srt else '.srt') not in hint
 
-    def open_form(self, srt=False):
-        assert ui.text(self.control(OPEN)) == 'Export VTT'
+    def open_captions(self):
+        assert ui.text(self.control(OPEN)) == 'Export captions'
         self.click(OPEN)
+
+    def open_form(self, srt=False):
+        self.open_captions()
         ui.wait(lambda: self.visible(FOLDER))
         assert all(self.visible(i) for i in (EXPORT, CANCEL, SRT, NOTICE))
         assert [ui.text(self.control(i)) for i in (EXPORT, CANCEL, SRT)] == ['Export', 'Cancel', 'SRT']
@@ -150,8 +160,10 @@ class CaptionPanel:
         self.choose(folder)
         assert ui.message(self.control(SRT), BM_GETCHECK) == int(srt)
         self.click(EXPORT)
-        ui.wait(lambda: self.visible(OPEN) and not self.visible(FOLDER))
-        assert not self.visible(SRT)
+        # Layout updates the controls sequentially. The timer can expose OPEN
+        # before it hides SRT, so wait for the entire confirmation row to close.
+        ui.wait(lambda: self.visible(OPEN) and self.visible(NOTICE)
+                and not any(self.visible(i) for i in (FOLDER, EXPORT, CANCEL, SRT)))
         lines = self.notice().splitlines()
         assert len(lines) == 2 and lines[0] == 'Captions exported.'
         saved = Path(lines[1])
@@ -168,10 +180,11 @@ def sample(job, work, profile, report, stage, context):
     launcher = subprocess.Popen(command, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
     window = ui.wait(lambda: sample_window(job, launcher))
-    panel = CaptionPanel(window, context)
+    panel = CaptionPanel(window, context, work)
     assert not u.IsWindowEnabled(panel.control(2)) and not u.IsWindowEnabled(panel.control(12))
     stage(context + '_toggle_notice_and_cancel')
     panel.open_form(srt=True)
+    assert ui.text(panel.control(FOLDER)) == DEFAULT_CAPTION_FOLDER
     cancelled = work / ('cancelled-' + context)
     panel.choose(cancelled)
     for checked in (False, True):
@@ -181,6 +194,7 @@ def sample(job, work, profile, report, stage, context):
     panel.click(CANCEL)
     ui.wait(lambda: panel.visible(OPEN) and not panel.visible(FOLDER))
     assert not panel.visible(SRT) and not cancelled.exists()
+    assert ui.text(panel.control(FOLDER)) == DEFAULT_CAPTION_FOLDER
 
     folder = work / '字幕 export'
     blocked = profile / ('blocked-' + context)
@@ -239,15 +253,23 @@ def empty_studio(profile, stage):
             stage('empty_' + name)
             ui.message(root, WM_COMMAND, nav)
             ui.message(root, WM_COMMAND, 127)
-            panel = CaptionPanel(root, name)
+            panel = CaptionPanel(root, name, profile.parent)
             assert panel.panel not in seen
             seen.add(panel.panel)
             assert ui.text(panel.control(2)) == 'Start captions'
-            panel.click(OPEN)
+            assert ui.text(panel.control(FOLDER)) == DEFAULT_CAPTION_FOLDER
+            panel.open_captions()
             ui.wait(lambda: panel.visible(NOTICE))
             assert panel.notice() == 'No captions to export.'
             assert panel.visible(OPEN) and not any(panel.visible(i) for i in (FOLDER, EXPORT, CANCEL, SRT))
             assert ui.text(panel.control(2)) == 'Start captions'
+            stage(name + '_history_export_defaults')
+            panel.click(transcript.HISTORY)
+            ui.wait(lambda: panel.visible(HISTORY_FOLDER) and panel.visible(HISTORY_LABEL))
+            assert ui.text(panel.control(HISTORY_FOLDER)) == r'D:\LumaLive\Exports'
+            assert ui.text(panel.control(HISTORY_LABEL)) == 'Export folder · Markdown'
+            panel.click(transcript.SESSION)
+            ui.wait(lambda: panel.visible(OPEN) and not panel.visible(HISTORY_FOLDER))
         stage('close_studio')
         ui.message(root, WM_COMMAND, 117)
         assert [ui.text(u.GetDlgItem(root, i)) for i in (101, 102, 124)] == [
@@ -309,6 +331,7 @@ def run(work):
               source / 'tests/TranscriptPanelTests.cpp', source / 'include/AiPanel.hpp',
               source / 'include/SessionAi.hpp', source / 'include/CaptionFile.hpp',
               source / 'include/CaptionExport.hpp', source / 'include/SessionArchive.hpp',
+              source / 'include/SessionExportFolders.hpp',
               source / 'src/StudioPreview.cpp', source / 'src/MeetingPreview.cpp']
     start = time.monotonic()
     result = dict(status='failed', started_utc=datetime.now(timezone.utc).isoformat(),
