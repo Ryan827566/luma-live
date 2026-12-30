@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -46,13 +47,13 @@ class ReportTests(unittest.TestCase):
         os.utime(library, (100, 100))
         os.utime(executable, (200, 200))
 
-    def invoke_main(self, side_effect=None):
+    def invoke_main(self, side_effect=None, argv=None):
         stderr = io.StringIO()
         with patch.object(verifier, "__file__", str(self.root / "scripts/windows/verify_client.py")), \
                 patch.object(verifier.subprocess, "run", side_effect=side_effect,
                              return_value=subprocess.CompletedProcess([], 0)) as child, \
                 redirect_stdout(io.StringIO()), redirect_stderr(stderr):
-            code = verifier.main([])
+            code = verifier.main(argv or [])
         return code, child, stderr.getvalue()
 
     def assert_completed_checks(self, child, current):
@@ -266,6 +267,50 @@ class ReportTests(unittest.TestCase):
                 self.assertIn("finished_utc", check)
                 self.assertTrue(check["error"])
                 self.assertTrue(Path(check["log"]).is_file())
+
+    @unittest.skipUnless(os.name == "nt", "Windows verifier preflight")
+    def test_provider_config_uses_the_same_selected_build_as_provider_settings(self):
+        self.binary = self.root / "output/current build/Release"
+        self.configured_build()
+        code, child, error = self.invoke_main(argv=["--binary-dir", str(self.binary)])
+        self.assertEqual(code, 0, error)
+        current = self.read()
+        self.assert_completed_checks(child, current)
+        calls = {check["name"]: call for check, call in zip(current["checks"], child.call_args_list)}
+        self.assertEqual(calls["provider-settings"].args[0],
+                         [str(self.binary / "luma_ai_provider_settings_tests.exe")])
+        self.assertEqual(calls["provider-config"].args[0], [
+            sys.executable, "-B", "LumaLive/server/ai-gateway/python/test_provider_settings.py",
+            "--binary-dir", str(self.binary),
+        ])
+        self.assertEqual(calls["provider-config"].kwargs["timeout"], 60)
+
+    @unittest.skipUnless(os.name == "nt", "Windows DPAPI interoperability")
+    def test_missing_selected_provider_writer_does_not_fall_back_to_default(self):
+        # Isolate both paths from the developer's actual binaries and settings.
+        source = Path(verifier.__file__).resolve().parents[2] / "LumaLive/server/ai-gateway/python"
+        fixture = self.root / "LumaLive/server/ai-gateway/python"
+        fixture.mkdir(parents=True)
+        for name in ("gateway.py", "provider_settings.py", "test_provider_settings.py"):
+            shutil.copyfile(source / name, fixture / name)
+        writer = "luma_ai_provider_settings_tests.exe"
+        selected = self.root / "output/current build/Release"
+        selected.mkdir(parents=True)
+        self.binary.mkdir(parents=True)
+        for directory in (self.binary, selected):
+            with self.subTest(directory=directory):
+                if directory == self.binary:
+                    args = ["-m", "unittest", "discover", "-s", str(fixture),
+                            "-p", "test_provider_settings.py", "-k", "native_writer_interoperability"]
+                else:
+                    (self.binary / writer).write_bytes(b"stale default, not executable")
+                    args = [str(fixture / "test_provider_settings.py"), "--binary-dir", str(selected),
+                            "Tests.test_native_writer_interoperability"]
+                result = subprocess.run([sys.executable, "-B", *args], cwd=self.root,
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(f"Build native settings target before interoperability test: {directory / writer}",
+                              result.stderr)
 
     @unittest.skipUnless(os.name == "nt", "Windows verifier preflight")
     def test_all_checks_finish_passed_only_after_successful_completion(self):

@@ -176,7 +176,7 @@ def main(argv=None):
         run("ai-state", [str(binary / "luma_session_ai_tests.exe")], 30)
         run("captions", [str(binary / "luma_caption_overlay_tests.exe"), str(root / "output/caption-overlay.bmp")], 20)
         run("gateway", [sys.executable, "-m", "unittest", "discover", "-s", "LumaLive/server/ai-gateway/python", "-p", "test_gateway.py"], 60)
-        run("provider-config", [sys.executable, "-m", "unittest", "discover", "-s", "LumaLive/server/ai-gateway/python", "-p", "test_provider_settings.py"], 60)
+        run("provider-config", [sys.executable, "-B", "LumaLive/server/ai-gateway/python/test_provider_settings.py", "--binary-dir", str(binary)], 60)
         run("native-health", [sys.executable, "LumaLive/server/ai-gateway/python/test_native_health.py", str(binary / "luma_ai_service_health_tests.exe")], 60)
         run("native-ai", [sys.executable, "LumaLive/server/ai-gateway/python/test_native_client.py", str(binary / "luma_session_ai_gateway_tests.exe")], 60)
         run("native-ai-response-boundaries", [sys.executable, "-B", "LumaLive/server/ai-gateway/python/test_native_response_boundaries.py", str(binary / "luma_session_ai_gateway_tests.exe"), "--report", str(root / "output" / ("native-ai-response-boundaries-" + record["run_id"] + ".json"))], 360)

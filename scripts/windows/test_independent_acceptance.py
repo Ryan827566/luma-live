@@ -141,8 +141,11 @@ class ReportTests(unittest.TestCase):
                     and isinstance(n.func, ast.Name) and n.func.id == 'run'
                     and n.args and isinstance(n.args[0], ast.Constant)]
 
-        # Keep the full original contract. Insert only the reviewed extra calls,
-        # including arguments, ordering, report destinations and hard timeouts.
+        # Preserve the baseline order and timeouts. The provider-config script
+        # now receives the same validated output directory as provider-settings.
+        provider_config = ast.parse('''run("provider-config", [sys.executable, "-B",
+            "LumaLive/server/ai-gateway/python/test_provider_settings.py",
+            "--binary-dir", str(binary)], 60)''', mode='eval').body
         additions = {
             'auth-client': '''run("auth-contact-call", [str(binary / "luma_contact_call_tests.exe")], 45)''',
             'provider-settings': '''run("session-export-folders", [str(binary / "luma_session_export_folders_tests.exe")], 10)''',
@@ -155,6 +158,8 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(len(old), 27)
         expected = []
         for call in old:
+            if call.args[0].value == 'provider-config':
+                call = provider_config
             expected.append(ast.dump(call, include_attributes=False))
             extra = additions.get(call.args[0].value)
             if extra:

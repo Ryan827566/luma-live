@@ -1,4 +1,6 @@
+import argparse
 import os
+import sys
 import tempfile
 import uuid
 import unittest
@@ -13,6 +15,9 @@ import provider_settings as settings
 
 PAYLOAD=b'BASE_URL=https://example.invalid/v1\nAPI_KEY=fixture-secret\nTRANSCRIBE_MODEL=asr-fixture\nCHAT_MODEL=chat-fixture\nTTS_MODEL=\nTTS_VOICE=\n'
 class Tests(unittest.TestCase):
+    # Standalone unittest discovery keeps the usual local build directory.
+    binary_dir = Path(__file__).resolve().parents[4] / 'output/next/Release'
+
     def test_payload_validation(self):
         self.assertEqual(settings.parse_payload(PAYLOAD)['API_KEY'],'fixture-secret')
         for bad in (b'garbage',PAYLOAD+b'API_KEY=duplicate\n',PAYLOAD.replace(b'fixture-secret',b'bad\x00value'),PAYLOAD.replace(b'asr-fixture',b'\xff'),PAYLOAD+b'UNKNOWN=x\n'):
@@ -40,8 +45,9 @@ class Tests(unittest.TestCase):
         finally:server.shutdown();server.server_close();worker.join()
     @unittest.skipUnless(os.name=='nt','Windows DPAPI interoperability')
     def test_native_writer_interoperability(self):
-        exe=Path(__file__).resolve().parents[4]/'output/next/Release/luma_ai_provider_settings_tests.exe'
-        if not exe.is_file():self.fail('Build native settings target before interoperability test')
+        exe = self.binary_dir / 'luma_ai_provider_settings_tests.exe'
+        if not exe.is_file():
+            self.fail(f'Build native settings target before interoperability test: {exe}')
         directory=Path(tempfile.gettempdir())/('luma-provider-'+uuid.uuid4().hex)
         directory.mkdir()  # Inherit the approved directory ACL; mkdtemp mode 0700 breaks restricted-token child access.
         file=directory/'settings.dat'
@@ -52,4 +58,12 @@ class Tests(unittest.TestCase):
         finally:
             file.unlink(missing_ok=True)
             directory.rmdir()
-if __name__=='__main__':unittest.main()
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument('--binary-dir', type=Path)
+    args, test_args = parser.parse_known_args()
+    if args.binary_dir is not None:
+        Tests.binary_dir = args.binary_dir.resolve()
+    unittest.main(argv=[sys.argv[0], *test_args])
