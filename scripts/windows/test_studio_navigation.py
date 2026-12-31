@@ -8,6 +8,7 @@ import time
 import uuid
 import shutil
 import threading
+from meeting_ui_fixture import MeetingUiFixture
 from workspace_auth_fixture import WorkspaceAuthFixture
 from pathlib import Path
 
@@ -37,7 +38,9 @@ profile_parent = Path(sys.argv[1]).resolve().parents[2] / "tmp"
 profile_parent.mkdir(parents=True, exist_ok=True)
 profile = profile_parent / ("luma-ui-profile-" + uuid.uuid4().hex)
 profile.mkdir()
-env = {key.upper(): value for key, value in os.environ.items()}; env["LOCALAPPDATA"] = str(profile)
+env = {key.upper(): value for key, value in os.environ.items()
+       if not key.upper().startswith("LUMALIVE_MEETING_")}
+env["LOCALAPPDATA"] = str(profile)
 env["LUMALIVE_AUTH_ENV"]="test"; env["LUMALIVE_AUTH_TLS_CA_FILE"]=""
 env["LUMALIVE_ACCOUNT_SETTINGS_PATH"] = str(profile / "account.conf")
 archive_fixture = Path(sys.argv[1]).resolve().parent / "luma_session_archive_tests.exe"
@@ -391,15 +394,20 @@ try:
     assert u.GetWindowLongW(root, -16) == style, "Meeting fullscreen did not restore root"
     assert not (u.GetWindowLongW(meeting_ai, -16) & 0x10000000)
     if len(sys.argv) > 2:
-        fixture = subprocess.Popen([sys.argv[2]], startupinfo=startup, stdout=subprocess.DEVNULL)
-        time.sleep(1)
-        def text(control_id, value):
-            buffer = c.create_unicode_buffer(value)
-            u.SendMessageW(u.GetDlgItem(meeting, control_id), 0xC, 0, c.cast(buffer, c.c_void_p).value)
-        text(200, "127.0.0.1:19730"); text(201, "ui-review"); text(202, "review-host")
+        logs = Path(sys.argv[1]).resolve().parent / "ui-checks"
+        fixture = MeetingUiFixture(sys.argv[2], logs, startupinfo=startup)
+        for control_id, value in ((200, fixture.server), (201, "ui-review"), (202, "review-host")):
+            control = u.GetDlgItem(meeting, control_id)
+            set_text(control, value)
+            if text_of(control) != value:
+                raise RuntimeError(f"Meeting control {control_id} rejected the fixture settings")
+        fixture.require_running()
         u.SendMessageW(meeting, 0x111, 203, 0)
         until = time.monotonic() + 8
-        while u.SendMessageW(u.GetDlgItem(meeting, 210), 0x18B, 0, 0) < 3 and time.monotonic() < until: time.sleep(.1)
+        while u.SendMessageW(u.GetDlgItem(meeting, 210), 0x18B, 0, 0) < 3 and time.monotonic() < until:
+            fixture.require_running()
+            time.sleep(.1)
+        fixture.require_running()
         assert u.SendMessageW(u.GetDlgItem(meeting, 210), 0x18B, 0, 0) == 3, "Real meeting did not join"
         u.SendMessageW(root, 0x111, 117, 0)
         u.SendMessageW(root, 0x111, 114, 0)  # call join must be blocked while meeting owns session
@@ -453,15 +461,16 @@ try:
         while u.GetWindowLongW(root, -16) != style and time.monotonic() < until: time.sleep(.05)
         assert u.GetWindowLongW(root, -16) == style, "Second Escape did not leave fullscreen"
         u.SendMessageW(u.GetDlgItem(meeting, 212), 0xF5, 0, 0)
+        fixture.require_running()
         u.SendMessageW(confirmation, 0xF5, 0, 0)
-        assert fixture.wait(timeout=8) == 0, "Fixture did not observe meeting end"
+        fixture.wait_for_end(timeout=8)
         time.sleep(.2)
         print("PASS: three real participants retained across tabs, call exclusivity and end flow")
     print("PASS: left sidebar, embedded call/meeting AI, retained meeting page and isolated contexts")
 finally:
+    if fixture: fixture.close()
     if auth_fixture: auth_fixture.close()
     health_server.shutdown(); health_server.server_close(); health_thread.join(2)
-    if fixture and fixture.poll() is None: fixture.terminate(); fixture.wait()
     if root: u.PostMessageW(root, 0x10, 0, 0)
     try: process.wait(timeout=15)
     except subprocess.TimeoutExpired:

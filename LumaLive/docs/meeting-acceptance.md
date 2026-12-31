@@ -55,7 +55,13 @@ Fresh standalone Release build passed. Application-owned rendering passed at req
 
 Three-client media and session tests passed with additional checks: mute/video-off reject continuing synthetic capture input, source changes propagate, decoded media resumes, removal stops delivery, same-ID rejoin works, and meeting end cleans up. These validate real native codecs with synthetic sources, not physical camera/mic/speaker/screen devices.
 
-Run output/camera-preview/Release/Start-Meeting.cmd. UI helper luma_meeting_ui_fixture creates a local server on 19730 and two device-off participants for at most 30 seconds. Core meeting UI is implemented, but full module/product acceptance is incomplete; keep this checkpoint on the development branch.
+For local UI diagnostics, build both `luma_meeting_render_tests` and `luma_meeting_ui_fixture` from the same revision. With Python on PATH, run the following from the repository root in PowerShell. Point `-BinaryDirectory` at the Release directory of that build.
+
+```powershell
+.\scripts\windows\Test-MeetingUi.ps1 -BinaryDirectory .\output\rtc-config-20261029\Release
+```
+
+The Python driver waits for the fixture to announce a dynamically assigned IPv4 loopback port. It rejects older fixtures without the loopback marker. The fixture runs two camera-off, microphone-off guests for at most 30 seconds. Look under `ui-checks` in the selected directory for the fixture log and the idle and joined-control renders. Physical multiparty acceptance remains open.
 
 ## Meeting DPI and interaction regression checkpoint
 
