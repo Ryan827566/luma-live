@@ -49,18 +49,32 @@ void CheckKeys(HWND root, HWND panel, HWND text, const std::wstring& sample) {
         SendMessageW(text, EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
         return start == index && end == index + count;
     };
+    const auto heading = GetDlgItem(panel, 55);
+    auto feedback = [&] {
+        wchar_t title[128]{};
+        Require(GetWindowTextW(heading, title, 128) > 0, "No session heading");
+        return std::wstring(title);
+    };
+    const auto original = feedback();
     SetFocus(text);
     Key(root, text, 'F', VK_CONTROL);
     Require(query && GetFocus() == query, "Ctrl+F did not focus the session search box");
     SetWindowTextW(query, L"laUNch");
     Key(root, query, VK_RETURN);
     Require(selected(first, 6), "Enter did not find the first match");
+    Require(feedback().find(L"1 / 3") != std::wstring::npos, "Wrong first match number");
     Key(root, query, VK_RETURN, VK_SHIFT);
     Require(selected(last, 6), "Shift+Enter did not wrap to the last match");
-    const auto updated = sample + L"\r\nNew line";
+    Require(feedback().find(L"3 / 3") != std::wstring::npos, "Wrong reverse wrap number");
+    const auto updated = sample + L"\r\nNew Launch";
     ReplaceTranscriptText(text, updated.c_str());
     Require(selected(last, 6), "Search selection changed on update");
+    Require(feedback() == original, "Stale count after appending text");
+    Key(root, query, VK_RETURN);
+    Require(selected(updated.rfind(L"Launch"), 6) && feedback().find(L"4 / 4") != std::wstring::npos,
+            "New text missing from next search");
     SendDlgItemMessageW(panel, 54, BM_CLICK, 0, 0);
+    Require(feedback() == original, "Latest left a stale count");
     Require(selected(updated.size(), 0), "Latest did not resume at the end");
     SetWindowTextW(query, L"temporary search");
 }
@@ -154,8 +168,8 @@ void Run(AiPanel::Context context, bool interactive, bool captions = false) {
     for (int id = 2; id < 51; ++id)
         if (auto item = GetDlgItem(panel, id); item && id != 4) EnableWindow(item, FALSE);
     SetDlgItemTextW(panel, 1, UiLabel(
-        L"离线示例 · 查找「发布」或 Launch。按 Enter 查找下一处，Shift+Enter 查找上一处。未启用录音或 AI 服务。",
-        L"Offline sample. Find Launch or 发布. Use Enter for next and Shift+Enter for previous. No recording or AI service."));
+        L"离线示例 · 查找「发布」或 Launch，各有 3 处。Enter 下一处，Shift+Enter 上一处。未录音或联网。",
+        L"Offline sample. Search for Launch (3 matches) or 发布. Use Enter for next and Shift+Enter for previous. No recording or AI service."));
     std::wstring sample =
         L"09:00   小林    明天发布桌面版。Launch checklist\r\n"
         L"09:01   Alex    We will verify both sides of the call.\r\n"
@@ -231,7 +245,7 @@ int wmain(int argc, wchar_t** argv) {
         Run(meeting ? AiPanel::Context::Meeting : AiPanel::Context::Call, demo, captions);
         if (!demo) {
             Run(AiPanel::Context::Meeting, false);
-            std::cout << "PASS: call and meeting search keys, wrap, append, latest, hide, captions off\n";
+            std::cout << "PASS: call and meeting search keys, progress, wrap, append, latest, hide, captions off\n";
         }
         return 0;
     } catch (const std::exception& e) {

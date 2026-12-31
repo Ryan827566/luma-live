@@ -16,7 +16,10 @@ void CheckTranscriptSearch(HWND edit) {
         const int line = int(SendMessageW(edit, EM_LINEFROMCHAR, position, 0));
         return line >= first() && line < first() + TranscriptVisibleLines(edit);
     };
-    require(!FindTranscript(edit, L"missing", false), "Matched text in empty transcript");
+    TranscriptMatch progress{4, 8};
+    auto at = [&](int index, int total) { return progress.index == index && progress.total == total; };
+    require(!FindTranscript(edit, L"missing", false, &progress) && at(0, 0),
+            "Empty transcript retained search progress");
     const std::wstring token = L"\u4e2d\u6587\U0001F600 [a.*]";
     std::wstring text = L"\U0001F642 [abc]\r\n";
     const auto top = text.size();
@@ -27,25 +30,37 @@ void CheckTranscriptSearch(HWND edit) {
     for (int i = 0; i < 60; ++i) text += L"later line\r\n";
     ReplaceTranscriptText(edit, text.c_str());
     require(!visible(top) && !visible(middle), "Search setup did not start at tail");
-    require(FindTranscript(edit, token, false) && selected(edit, top, token.size()) && visible(top),
+    require(FindTranscript(edit, token, false, &progress) && at(1, 2) &&
+            selected(edit, top, token.size()) && visible(top),
             "Forward wrap, literal punctuation, case or UTF-16 offsets failed");
-    require(FindTranscript(edit, token, false) && selected(edit, middle, token.size()) && visible(middle),
+    require(FindTranscript(edit, token, false, &progress) && at(2, 2) &&
+            selected(edit, middle, token.size()) && visible(middle),
             "Next occurrence not selected and visible");
-    require(FindTranscript(edit, token, true) && selected(edit, top, token.size()) && visible(top),
+    require(FindTranscript(edit, token, true, &progress) && at(1, 2) &&
+            selected(edit, top, token.size()) && visible(top),
             "Previous occurrence did not start before the selection");
-    require(FindTranscript(edit, token, true) && selected(edit, middle, token.size()) && visible(middle),
+    require(FindTranscript(edit, token, true, &progress) && at(2, 2) &&
+            selected(edit, middle, token.size()) && visible(middle),
             "Previous occurrence did not wrap");
     const int reading = first();
-    require(!FindTranscript(edit, L"", false) && !FindTranscript(edit, L"[a.+]", true) &&
+    require(!FindTranscript(edit, L"", false, &progress) && at(0, 0) &&
             selected(edit, middle, token.size()) && first() == reading,
-            "Empty or unmatched search moved the selection or viewport");
+            "Empty search retained progress or moved the selection or viewport");
+    progress = {2, 2};
+    require(!FindTranscript(edit, L"[a.+]", true, &progress) && at(0, 0) &&
+            selected(edit, middle, token.size()) && first() == reading,
+            "Miss retained progress or moved the selection or viewport");
     text += L"Inbound caption\r\n";
     ReplaceTranscriptText(edit, text.c_str());
     require(selected(edit, middle, token.size()) && first() == reading,
             "Incoming caption interrupted search result");
     const std::wstring across = token + L"\r\nNext";
-    require(FindTranscript(edit, token + L"\nNEXT", false) && selected(edit, middle, across.size()),
+    require(FindTranscript(edit, token + L"\nNEXT", false, &progress) && at(1, 1) &&
+            selected(edit, middle, across.size()),
             "LF query did not match a displayed CRLF with the correct width");
+    SendMessageW(edit, EM_SETSEL, middle + 1, middle + 1);
+    require(FindTranscript(edit, token + L"\rNext", true, &progress) && at(1, 1) &&
+            selected(edit, middle, across.size()), "Caret inside a lone CRLF match did not wrap");
     require(FindTranscript(edit, across, true) && selected(edit, middle, across.size()),
             "Wrapped single CRLF match failed");
     FollowTranscript(edit);
@@ -54,6 +69,56 @@ void CheckTranscriptSearch(HWND edit) {
     text += L"Following again\r\n";
     ReplaceTranscriptText(edit, text.c_str());
     require(selected(edit, text.size(), 0) && first() > bottom, "Append did not resume following");
+    ReplaceTranscriptText(edit, L"");
+}
+void CheckTranscriptCounts(HWND edit) {
+    TranscriptMatch progress{};
+    auto expect = [&](bool backwards, int index, int offset) {
+        require(FindTranscript(edit, L"aa", backwards, &progress) &&
+                progress.index == index && progress.total == 2 && selected(edit, offset, 2),
+                "Overlapping matches changed direction, count or selection");
+    };
+    ReplaceTranscriptText(edit, L"aAaAa");
+    SendMessageW(edit, EM_SETSEL, 5, 5);
+    expect(true, 2, 2);  // Greedy matches are [0,2) and [2,4), even from the end.
+    expect(true, 1, 0);
+    expect(false, 2, 2);
+    expect(false, 1, 0);
+    SendMessageW(edit, EM_SETSEL, 1, 1);
+    expect(false, 2, 2);
+    SendMessageW(edit, EM_SETSEL, 1, 3);
+    expect(false, 1, 0);
+    SendMessageW(edit, EM_SETSEL, 1, 3);
+    expect(true, 2, 2);
+    require(!FindTranscript(edit, L"longer", false, &progress) && !progress.index && !progress.total &&
+            selected(edit, 2, 2), "Oversized query retained a count or changed selection");
+
+    // Compare ordinal case handling and UTF-16 positions with the native search.
+    const std::wstring text = L"\U00010400\U00010428 \u00c9\U0001F600 \u00e9\U0001F600";
+    ReplaceTranscriptText(edit, text.c_str());
+    for (const std::wstring query : {L"\U00010428", L"\u00e9\U0001F600"}) {
+        int count = 0, last = -1;
+        const int width = int(query.size());
+        for (int from = 0; from + width <= int(text.size()); from = last + width) {
+            const int found = FindStringOrdinal(FIND_FROMSTART, text.data() + from,
+                                                int(text.size()) - from, query.data(), width, TRUE);
+            if (found < 0) break;
+            last = from + found;
+            ++count;
+        }
+        SendMessageW(edit, EM_SETSEL, 0, 0);
+        require(FindTranscript(edit, query, true, &progress) && progress.index == count &&
+                progress.total == count && selected(edit, last, width),
+                "Ordinal case matching or surrogate pair offsets differ from native search");
+    }
+
+    std::wstring repeated;
+    for (int i = 0; i < 199; ++i) repeated += std::wstring(998, L'a') + L"\r\n";
+    repeated += std::wstring(999, L'a') + L'b';
+    ReplaceTranscriptText(edit, repeated.c_str());
+    require(FindTranscript(edit, std::wstring(255, L'A') + L'B', false, &progress) &&
+            progress.index == 1 && progress.total == 1 && selected(edit, repeated.size() - 256, 256),
+            "Repeated prefixes skipped the last match");
     ReplaceTranscriptText(edit, L"");
 }
 LRESULT CALLBACK ClosingParent(HWND h,UINT m,WPARAM w,LPARAM l){
@@ -72,6 +137,7 @@ int main() {
     auto first = [&] { return int(SendMessageW(edit, EM_GETFIRSTVISIBLELINE, 0, 0)); };
     try {
         CheckTranscriptSearch(edit);
+        CheckTranscriptCounts(edit);
         std::wstring text;
         for (int i = 0; i < 100; ++i) text += L"Transcript line " + std::to_wstring(i) + L"\r\n";
         ReplaceTranscriptText(edit, text.c_str());
@@ -145,8 +211,13 @@ int main() {
         SendMessageW(edit, EM_LINESCROLL, 0, -first());
         require(FindTranscript(edit, L"LATE HIT", false) && selected(edit, lateHit, 8) && first() > 65535,
                 "Long transcript search truncated selection or scroll position");
-        require(FindTranscript(edit, L"x", true) && selected(edit, lateHit - 3, 1),
-                "Previous search truncated the current selection to 16 bits");
+        TranscriptMatch progress{};
+        require(FindTranscript(edit, L"x", true, &progress) && selected(edit, lateHit - 3, 1) &&
+                progress.index == 70000 && progress.total == 70000,
+                "Previous search truncated the current selection or count to 16 bits");
+        require(FindTranscript(edit, L"X", false, &progress) && selected(edit, 0, 1) &&
+                progress.index == 1 && progress.total == 70000,
+                "Forward wrap lost the long transcript count");
         FollowTranscript(edit);
         SendMessageW(edit,EM_LINESCROLL,0,-first());b=bar();
         thumb={(b.rcScrollBar.left+b.rcScrollBar.right)/2,b.rcScrollBar.top+(b.xyThumbTop+b.xyThumbBottom)/2};

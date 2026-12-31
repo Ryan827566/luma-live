@@ -305,14 +305,27 @@ private:
  }
  int page_{11};bool settingsLoaded_{false},settingsDirty_{false},loadingSettings_{false};std::array<HWND,62> extra_{};std::vector<SessionArchive::Entry> archives_;std::string archiveDeleteId_;
  bool findComposing_{false},findMissed_{false},shortHeading_{false};
+ TranscriptMatch findProgress_{};
  void UpdateFindHeading(){
   if(!extra_[55])return;
+  if(findProgress_.index){
+   const auto count=std::to_wstring(findProgress_.index)+L" / "+std::to_wstring(findProgress_.total);
+   const auto label=UiLabel(L"匹配 ",L"Match ")+count;
+   bool fits=false;
+   if(auto dc=GetDC(extra_[55])){
+    const auto old=SelectObject(dc,font_);SIZE size{};RECT bounds{};
+    fits=GetClientRect(extra_[55],&bounds)&&GetTextExtentPoint32W(dc,label.c_str(),int(label.size()),&size)&&size.cx<=bounds.right;
+    SelectObject(dc,old);ReleaseDC(extra_[55],dc);
+   }
+   SetWindowTextW(extra_[55],(fits?label:count).c_str());
+   return;
+  }
   SetWindowTextW(extra_[55],findMissed_?UiLabel(L"未找到匹配项",L"No matches"):
    shortHeading_?UiLabel(L"会话记录",L"Transcript"):UiLabel(L"会话记录与生成结果",L"Transcript and generated results"));
  }
- void SetFindMissed(bool missed){
-  if(findMissed_==missed)return;
-  findMissed_=missed;UpdateFindHeading();
+ void ResetFindFeedback(){
+  if(!findMissed_&&!findProgress_.index)return;
+  findMissed_=false;findProgress_={};UpdateFindHeading();
  }
  void ClearSessionFind(){
   findComposing_=false;
@@ -321,7 +334,7 @@ private:
    // Even an empty field can retain the last deleted query for Undo.
    if(SendMessageW(extra_[51],EM_CANUNDO,0,0))SendMessageW(extra_[51],EM_EMPTYUNDOBUFFER,0,0);
   }
-  SetFindMissed(false);
+  ResetFindFeedback();
  }
  bool SessionFindVisible()const{
   return page_==11&&window_&&text_&&extra_[51]&&(GetWindowLongPtrW(window_,GWL_STYLE)&WS_VISIBLE);
@@ -329,8 +342,13 @@ private:
  void FindInSession(bool backwards){
   if(!SessionFindVisible()||findComposing_)return;
   const auto query=Field(51);
-  if(query.empty()){SetFocus(extra_[51]);return;}
-  SetFindMissed(!FindTranscript(text_,query,backwards));
+  if(query.empty()){ResetFindFeedback();SetFocus(extra_[51]);return;}
+  // The helper itself sends EM_SETSEL. Publish the new result only after it returns.
+  findProgress_={};
+  TranscriptMatch match{};
+  findMissed_=!FindTranscript(text_,query,backwards,&match);
+  if(!findMissed_)findProgress_=match;
+  UpdateFindHeading();
  }
  static LRESULT CALLBACK SessionKeys(HWND h,UINT message,WPARAM w,LPARAM l,UINT_PTR id,DWORD_PTR data){
   auto self=reinterpret_cast<AiPanel*>(data);
@@ -338,6 +356,12 @@ private:
   if(h==self->extra_[51]){
    if(message==WM_IME_STARTCOMPOSITION)self->findComposing_=true;
    if(message==WM_IME_ENDCOMPOSITION||message==WM_KILLFOCUS)self->findComposing_=false;
+  }
+  if(h==self->text_){
+   // A multiline EDIT does not send EN_CHANGE for WM_SETTEXT, including live captions.
+   const bool move=message==EM_SETSEL||message==WM_LBUTTONDOWN||message==WM_LBUTTONDBLCLK||
+    (message==WM_KEYDOWN&&((w>=VK_PRIOR&&w<=VK_DOWN)||(w=='A'&&(GetKeyState(VK_CONTROL)&0x8000))));
+   if(message==WM_SETTEXT||message==EM_REPLACESEL||(self->findProgress_.index&&move))self->ResetFindFeedback();
   }
   if((message==WM_KEYDOWN||message==WM_GETDLGCODE||message==WM_CHAR)&&
      !self->findComposing_&&self->SessionFindVisible()){
@@ -385,10 +409,10 @@ private:
  void SwitchPage(int page){if(page_==11&&page!=11){ClearSessionFind();ClearCaptionExport();}archiveDeleteId_.clear();page_=page;if(page==12&&!archiveFiltered_&&!SearchBusy())RefreshArchives();if(page==13){LoadSettings();RefreshService();RefreshHealth();}Layout();SetFocus(extra_[page]);}
  bool ExtraCommand(WPARAM w){const int id=LOWORD(w);
   if(id==56||id==58||id==59||id==61){if(HIWORD(w)==BN_CLICKED)CaptionCommand(id);return true;}
-  if(id==51){if(HIWORD(w)==EN_CHANGE)SetFindMissed(false);return true;}
+  if(id==51){if(HIWORD(w)==EN_CHANGE)ResetFindFeedback();return true;}
   if(id>=52&&id<=54){
    if(HIWORD(w)!=BN_CLICKED||!SessionFindVisible())return true;
-   if(id==54){SetFindMissed(false);FollowTranscript(text_);}
+   if(id==54){ResetFindFeedback();FollowTranscript(text_);}
    else FindInSession(id==52);
    return true;
   }
@@ -516,11 +540,12 @@ if(id>=11&&id<=13){SwitchPage(id);return true;}if(id==18){SwitchPage(11);return 
   for(int i=0;i<8;++i)position(actions[i],margin+(i%cols)*(cell+gap),actionsY+(i/cols)*rowPitch,cell,i==4?180:36);
   // Keep find controls on the transcript heading row, independent of history and save feedback.
   shortHeading_=contentWidth<710;
-  const int headingWidth=shortHeading_?96:228,buttonWidth=84;
+  // Reserve room even for the six-digit counts allowed by the transcript limit.
+  const int headingWidth=shortHeading_?128:228,buttonWidth=84;
   const int findY=actionsY+(rows-1)*rowPitch+36+gap,findX=margin+headingWidth+gap;
   const int firstButton=width-margin-3*buttonWidth-2*gap;
-  UpdateFindHeading();
   position(extra_[55],margin,findY,headingWidth,34);
+  UpdateFindHeading();
   position(extra_[51],findX,findY,firstButton-gap-findX,34);
   for(int i=0;i<3;++i)position(extra_[52+i],firstButton+i*(buttonWidth+gap),findY,buttonWidth,34);
   const int transcriptY=findY+34+gap;
@@ -548,7 +573,7 @@ if(id>=11&&id<=13){SwitchPage(id);return true;}if(id==18){SwitchPage(11);return 
    case WM_TIMER:self->Refresh();return 0;
    case WM_COMMAND:if(self->ExtraCommand(w))return 0;if(self->page_!=11)return 0;if(LOWORD(w)==10){const char* langs[]={"en","zh","ja","ko","es"};auto index=SendMessageW(self->language_,CB_GETCURSEL,0,0);if(self->session.AutoTranslating())self->session.AutoTranslate("");else if(index>=0&&index<5)self->session.AutoTranslate(langs[index]);self->Refresh();}else if(LOWORD(w)==9){self->session.Keywords();self->Refresh();}else if(LOWORD(w)==7){self->session.Speak();}else if(LOWORD(w)==8){self->session.StopSpeech();PlaySoundW(nullptr,nullptr,0);self->speech_.clear();self->Refresh();}else if(LOWORD(w)==6){const char* langs[]={"en","zh","ja","ko","es"};auto index=SendMessageW(self->language_,CB_GETCURSEL,0,0);if(index>=0&&index<5)self->session.Translate(langs[index]);self->Refresh();}else if(LOWORD(w)==2){self->session.Enable(!self->session.Enabled());self->Refresh();}else if(LOWORD(w)==3){self->session.Summarize();self->Refresh();}return 0;
    case WM_CLOSE:self->Close();return 0;
-   case WM_DESTROY:self->captionWrite_.reset();self->captionSession_.reset();self->captionForm_=false;self->findComposing_=false;self->findMissed_=false;self->searchState_->canceled=true;self->searchState_=std::make_shared<SearchState>();self->archiveFiltered_=false;self->clearSearchRequested_=false;self->searchComposing_=false;self->archiveSearchStatus_.clear();self->exportState_=std::make_shared<ExportState>();self->health_.Invalidate();self->shownHealth_.clear();self->shownService_.clear();if(!self->speech_.empty()){PlaySoundW(nullptr,nullptr,0);self->speech_.clear();}KillTimer(h,1);self->window_=nullptr;self->text_=nullptr;self->shown_.clear();self->page_=11;self->settingsLoaded_=false;self->settingsDirty_=false;self->loadingSettings_=false;self->archives_.clear();self->archiveDeleteId_.clear();self->extra_={};if(self->font_){DeleteObject(self->font_);self->font_=nullptr;}if(self->title_){DeleteObject(self->title_);self->title_=nullptr;}return 0;
+   case WM_DESTROY:self->captionWrite_.reset();self->captionSession_.reset();self->captionForm_=false;self->findComposing_=false;self->findMissed_=false;self->findProgress_={};self->searchState_->canceled=true;self->searchState_=std::make_shared<SearchState>();self->archiveFiltered_=false;self->clearSearchRequested_=false;self->searchComposing_=false;self->archiveSearchStatus_.clear();self->exportState_=std::make_shared<ExportState>();self->health_.Invalidate();self->shownHealth_.clear();self->shownService_.clear();if(!self->speech_.empty()){PlaySoundW(nullptr,nullptr,0);self->speech_.clear();}KillTimer(h,1);self->window_=nullptr;self->text_=nullptr;self->shown_.clear();self->page_=11;self->settingsLoaded_=false;self->settingsDirty_=false;self->loadingSettings_=false;self->archives_.clear();self->archiveDeleteId_.clear();self->extra_={};if(self->font_){DeleteObject(self->font_);self->font_=nullptr;}if(self->title_){DeleteObject(self->title_);self->title_=nullptr;}return 0;
   }
   return DefWindowProcW(h,message,w,l);
  }

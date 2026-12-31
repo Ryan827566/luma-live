@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <climits>
 #include <string>
+#include <vector>
 
 namespace luma::client::ui::preview {
 inline int TranscriptVisibleLines(HWND edit) {
@@ -22,7 +23,14 @@ inline void UpdateTranscriptScrollbar(HWND edit) {
     const auto lines = int(SendMessageW(edit, EM_GETLINECOUNT, 0, 0));
     ShowScrollBar(edit, SB_VERT, lines > TranscriptVisibleLines(edit));
 }
-inline bool FindTranscript(HWND edit, const std::wstring& query, bool backwards) {
+struct TranscriptMatch {
+    int index{};
+    int total{};
+};
+
+inline bool FindTranscript(HWND edit, const std::wstring& query, bool backwards,
+                           TranscriptMatch* progress = nullptr) {
+    if (progress) *progress = {};
     if (!edit || query.empty()) return false;
     const int length = GetWindowTextLengthW(edit);
     if (length <= 0 || length == INT_MAX || query.size() > size_t(length)) return false;
@@ -40,20 +48,52 @@ inline bool FindTranscript(HWND edit, const std::wstring& query, bool backwards)
     }
     std::wstring text(size_t(length) + 1, L'\0');
     const int count = GetWindowTextW(edit, text.data(), length + 1);
-    if (needle.size() > size_t(count)) return false;
+    if (count <= 0 || needle.size() > size_t(count)) return false;
     DWORD start = 0, end = 0;
     SendMessageW(edit, EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
     const int width = int(needle.size());
-    auto find = [&](int from, int to) {
-        if (to - from < width) return -1;
-        const int offset = FindStringOrdinal(backwards ? FIND_FROMEND : FIND_FROMSTART,
-                                            text.data() + from, to - from, needle.data(), width, TRUE);
-        return offset < 0 ? -1 : from + offset;
+    // KMP keeps repeated prefixes linear. Its only table is for the query.
+    std::vector<int> prefix(needle.size());
+    auto equal = [](wchar_t a, wchar_t b) {
+        if (a == b) return true;
+        if (a < 128 && b < 128) {
+            auto upper = [](wchar_t c) { return c >= L'a' && c <= L'z' ? c - (L'a' - L'A') : int(c); };
+            return upper(a) == upper(b);
+        }
+        return CompareStringOrdinal(&a, 1, &b, 1, TRUE) == CSTR_EQUAL;
     };
-    int hit = backwards ? find(0, int(start)) : find(int(end), count);
-    // A wrapped match can straddle the original caret, or be the only hit.
-    if (hit < 0) hit = find(0, count);
-    if (hit < 0) return false;
+    auto advance = [&](int matched, wchar_t ch) {
+        for (;;) {
+            if (equal(ch, needle[matched])) return matched + 1;
+            if (!matched) return 0;
+            matched = prefix[matched - 1];
+        }
+    };
+    for (int i = 1; i < width; ++i)
+        prefix[i] = advance(prefix[i - 1], needle[i]);
+
+    // Both directions use the same left-to-right, non-overlapping matches.
+    // Keep the first (next) or last (previous) as the wrap destination.
+    int hit = -1, wrap = -1, matched = 0;
+    TranscriptMatch result{};
+    for (int i = 0; i < count; ++i) {
+        matched = advance(matched, text[i]);
+        if (matched != width) continue;
+        matched = 0;
+        const int offset = i + 1 - width;
+        if (backwards || !result.total) wrap = offset;
+        ++result.total;
+        if (backwards ? DWORD(i + 1) <= start : hit < 0 && DWORD(offset) >= end) {
+            hit = offset;
+            result.index = result.total;
+        }
+    }
+    if (!result.total) return false;
+    if (hit < 0) {
+        hit = wrap;
+        result.index = backwards ? result.total : 1;
+    }
+    if (progress) *progress = result;
     SendMessageW(edit, EM_SETSEL, hit, hit + width);
     SendMessageW(edit, EM_SCROLLCARET, 0, 0);
     // The search field can own focus, or the transcript can be hidden.

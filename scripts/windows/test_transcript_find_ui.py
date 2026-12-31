@@ -66,7 +66,11 @@ def rect(control):
     return r
 
 
-def exercise(root, panel, context, stage):
+def exercise(root, panel, context, stage, zh):
+    prefix = '匹配 ' if zh else 'Match '
+    miss = '未找到匹配项' if zh else 'No matches'
+    captions = '启用字幕' if zh else 'Start captions'
+
     def control(i):
         h = u.GetDlgItem(panel, i)
         assert ui.owned(h)
@@ -104,6 +108,7 @@ def exercise(root, panel, context, stage):
     def selected(index):
         start = hits[index]
         assert selection() == (start, start + units(needle))
+        assert read(FEEDBACK) == f'{prefix}{index + 1} / {len(hits)}'
         point = ui.message(edit, EM_POSFROMCHAR, start)
         bounds = w.RECT()
         assert u.GetClientRect(edit, c.byref(bounds))
@@ -113,8 +118,12 @@ def exercise(root, panel, context, stage):
     edit, entry = control(TEXT), control(QUERY)
     assert u.GetWindowLongW(edit, -16) & 0x0904 == 0x0904  # read-only, multiline, selection stays visible
     assert all(u.IsWindowVisible(control(i)) for i in (TEXT, QUERY, PREVIOUS, NEXT, LATEST, FEEDBACK))
-    assert [read(i) for i in (PREVIOUS, NEXT, LATEST)] == ['Previous', 'Next', 'Latest']
-    assert not read(QUERY) and read(2) == 'Start captions'
+    buttons = ['上一处', '下一处', '回到最新'] if zh else ['Previous', 'Next', 'Latest']
+    assert [read(i) for i in (PREVIOUS, NEXT, LATEST)] == buttons
+    assert not read(QUERY) and read(2) == captions
+    heading = read(FEEDBACK)
+    assert heading in (('会话记录', '会话记录与生成结果') if zh else
+                       ('Transcript', 'Transcript and generated results'))
     check_layout()
 
     stage(context + '_synthetic_transcript')
@@ -150,29 +159,85 @@ def exercise(root, panel, context, stage):
     stage(context + '_miss_preserves_view')
     before = (selection(), ui.message(edit, EM_FIRST), read(SAVE_NOTICE))
     ui.put(entry, 'absent-query')
+    assert read(FEEDBACK) == heading
     click(NEXT)
-    assert read(FEEDBACK) == 'No matches'
+    assert read(FEEDBACK) == miss
     assert (selection(), ui.message(edit, EM_FIRST), read(SAVE_NOTICE)) == before
     stage(context + '_latest')
     click(LATEST)
     assert selection() == (units(data), units(data))
-    assert ui.message(edit, EM_FIRST) > 0 and read(FEEDBACK) != 'No matches'
-    assert read(TEXT) == data and read(2) == 'Start captions'
+    assert ui.message(edit, EM_FIRST) > 0 and read(FEEDBACK) == heading
+    assert read(TEXT) == data and read(2) == captions
+
+    stage(context + '_reset_after_hit')
+    ui.put(entry, needle)
+    click(NEXT)
+    selected(0)
+    ui.message(edit, EM_SETSEL, 5, 9)
+    assert selection() == (5, 9) and read(FEEDBACK) == heading
+    click(NEXT)
+    selected(0)
+    click(LATEST)
+    assert selection() == (units(data), units(data)) and read(FEEDBACK) == heading
+    click(NEXT)
+    selected(0)
+
+    stage(context + '_text_replacement')
+    ui.put(edit, 'aaaaa')
+    assert read(FEEDBACK) == heading and read(QUERY) == needle
+    click(NEXT)
+    assert read(FEEDBACK) == miss
+    ui.put(edit, 'aaaaaa')
+    assert read(FEEDBACK) == heading and read(QUERY) == needle
+    ui.put(entry, 'aa')
+    ui.message(edit, EM_SETSEL, 0, 0)
+    for button, index in ((NEXT, 0), (PREVIOUS, 2), (NEXT, 0), (NEXT, 1)):
+        click(button)
+        assert selection() == (2 * index, 2 * index + 2)
+        assert read(FEEDBACK) == f'{prefix}{index + 1} / 3'
 
     stage(context + '_resize')
+    ui.put(edit, data)
     ui.put(entry, needle)
+    ui.message(edit, EM_SETSEL, 0, 0)
+    click(NEXT)
+    selected(0)
     current = rect(root)
     # A layout pass in the same workspace must keep the active search.
     assert u.SetWindowPos(root, None, 0, 0, current.right - current.left + 16, current.bottom - current.top,
                           ui.SWP_NOMOVE | ui.SWP_NOZORDER | ui.SWP_NOACTIVATE)
     assert read(QUERY) == needle and read(TEXT) == data
+    selected(0)
     check_layout()
+    stage(context + '_compact_counts')
+    # Constrain only this test-owned child. The Studio window has a larger minimum.
+    original, title = rect(panel), rect(control(FEEDBACK))
+    compact_width = round(640 * (title.bottom - title.top) / 34)
+    flags = ui.SWP_NOMOVE | ui.SWP_NOZORDER | ui.SWP_NOACTIVATE
+    assert u.SetWindowPos(panel, None, 0, 0, compact_width, original.bottom - original.top, flags)
+    selected(0)
+    check_layout()
+    ui.put(edit, '\r\n'.join(['x' * 50] * 2000))
+    ui.put(entry, 'x')
+    ui.message(edit, EM_SETSEL, 0, 0)
+    click(PREVIOUS)
+    assert read(FEEDBACK) == '100000 / 100000'
+    check_layout()
+    assert u.SetWindowPos(panel, None, 0, 0, original.right - original.left, original.bottom - original.top, flags)
+    assert read(FEEDBACK) == f'{prefix}100000 / 100000'
+    check_layout()
+    ui.put(edit, data)
+    ui.put(entry, needle)
+    ui.message(edit, EM_SETSEL, 0, 0)
+    click(NEXT)
+    selected(0)
     stage(context + '_history_clears_query')
     click(HISTORY)
     assert all(not u.IsWindowVisible(control(i)) for i in (TEXT, QUERY, PREVIOUS, NEXT, LATEST, FEEDBACK))
-    assert not read(QUERY) and not read(47)
+    assert not read(QUERY) and not read(47) and read(FEEDBACK) == heading
     click(SESSION)
-    assert not read(QUERY) and read(TEXT) == data and read(FEEDBACK) != 'No matches'
+    assert not read(QUERY) and read(TEXT) == data and read(FEEDBACK) == heading
+    assert selection() == (hits[0], hits[0] + units(needle))
     stage(context + '_history_clears_undo')
     # A deleted term must not be recoverable on returning to the session.
     ui.put(entry, needle)
@@ -183,7 +248,9 @@ def exercise(root, panel, context, stage):
     click(SESSION)
     assert not read(QUERY) and not ui.message(entry, 0xC6)
     ui.put(entry, needle)
-    return data
+    click(NEXT)
+    selected(1)
+    return data, heading
 
 
 def driver(binary, work, job):
@@ -191,7 +258,8 @@ def driver(binary, work, job):
         return 2
     profile = Path(os.environ['TEMP']).resolve().parent
     assert profile == work / 'private'
-    report = dict(status='running', steps=[], in_owned_job=True)
+    zh = os.environ['LUMALIVE_UI_LANGUAGE'] == 'zh-CN'
+    report = dict(status='running', steps=[], in_owned_job=True, language=os.environ['LUMALIVE_UI_LANGUAGE'])
 
     def save():
         (work / 'driver.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
@@ -224,24 +292,27 @@ def driver(binary, work, job):
                                   ui.SWP_NOMOVE | ui.SWP_NOSIZE | ui.SWP_NOACTIVATE)
             ui.message(root, WM_COMMAND, 127)
             call = ui.wait(lambda: visible_panel(root))
-            original = exercise(root, call, 'call', stage)
+            original, call_heading = exercise(root, call, 'call', stage, zh)
             stage('switch_to_meeting')
             ui.message(root, WM_COMMAND, 126)
             assert not u.IsWindowVisible(call) and not ui.text(u.GetDlgItem(call, QUERY))
+            assert ui.text(u.GetDlgItem(call, FEEDBACK)) == call_heading
             ui.message(root, WM_COMMAND, 127)
             meeting = ui.wait(lambda: visible_panel(root))
             assert meeting != call and ui.text(u.GetDlgItem(meeting, TEXT)) != original
-            exercise(root, meeting, 'meeting', stage)
+            _, meeting_heading = exercise(root, meeting, 'meeting', stage, zh)
             stage('switch_back_to_call')
             ui.message(root, WM_COMMAND, 117)
             assert not u.IsWindowVisible(meeting) and not ui.text(u.GetDlgItem(meeting, QUERY))
+            assert ui.text(u.GetDlgItem(meeting, FEEDBACK)) == meeting_heading
             ui.message(root, WM_COMMAND, 127)
             assert visible_panel(root) == call and ui.text(u.GetDlgItem(call, TEXT)) == original
-            assert not ui.text(u.GetDlgItem(call, QUERY))
+            assert not ui.text(u.GetDlgItem(call, QUERY)) and ui.text(u.GetDlgItem(call, FEEDBACK)) == call_heading
             stage('close_without_capture')
             ui.message(root, WM_COMMAND, 117)
-            assert [ui.text(u.GetDlgItem(root, i)) for i in (101, 102, 124)] == [
-                'Start camera', 'Start microphone', 'Share screen']
+            inactive = (['开启摄像头', '开启麦克风', '共享主屏幕'] if zh else
+                        ['Start camera', 'Start microphone', 'Share screen'])
+            assert [ui.text(u.GetDlgItem(root, i)) for i in (101, 102, 124)] == inactive
             assert ui.owned(root) and u.PostMessageW(root, 0x10, 0, 0)
             assert process.wait(timeout=10) == 0
             assert not select([probe], [], [], .2)[0]
@@ -267,7 +338,7 @@ def driver(binary, work, job):
     return int(report['status'] != 'passed')
 
 
-def run(binary, work):
+def run(binary, work, language):
     work.mkdir(parents=True, exist_ok=False)
     source = ROOT / 'LumaLive/client/ui/studio-preview'
     inputs = [SCRIPT, binary, binary.with_name('luma_account_ui_fixture.exe'),
@@ -276,12 +347,13 @@ def run(binary, work):
               source / 'include/TranscriptView.hpp', source / 'include/AiPanel.hpp',
               source / 'src/StudioPreview.cpp', source / 'src/MeetingPreview.cpp']
     start = time.monotonic()
-    result = dict(status='failed', started_utc=datetime.now(timezone.utc).isoformat(),
+    result = dict(status='failed', started_utc=datetime.now(timezone.utc).isoformat(), language=language,
                   timeout_seconds=TIMEOUT, job_empty=False, private_profile_removed=False)
     profile = work / 'private'
     try:
         result['sha256_before'] = hashes(inputs)
         env = owned.private_env(profile)
+        env['LUMALIVE_UI_LANGUAGE'] = language
         name = PREFIX + uuid.uuid4().hex
         cmd = [sys.executable, '-B', str(SCRIPT), str(binary), '--evidence-dir', str(work), '--worker', name]
         with subprocess.Popen(cmd, cwd=ROOT, env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
@@ -300,6 +372,7 @@ def run(binary, work):
         report = json.loads((work / 'driver.json').read_text(encoding='utf-8'))
         assert result['sha256_before'] == result['sha256_after']
         assert result['exit_code'] == 0 and report['status'] == 'passed'
+        assert report['language'] == language
         assert report['children_exited'] and report['in_owned_job']
         result.update(status='passed', steps=len(report['steps']))
     except Exception as error:
@@ -320,6 +393,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path)
     parser.add_argument('--evidence-dir', type=Path, required=True, help='New folder on D')
+    parser.add_argument('--language', choices=('en-US', 'zh-CN'), default='en-US')
     parser.add_argument('--worker', help=argparse.SUPPRESS)
     args = parser.parse_args()
     binary, work = args.binary.resolve(), args.evidence_dir.resolve()
@@ -329,7 +403,7 @@ def main():
         parser.error('Project, luma_studio.exe and evidence must reside on D')
     if args.worker:
         return driver(binary, work, args.worker)
-    return run(binary, work)
+    return run(binary, work, args.language)
 
 
 if __name__ == '__main__':
