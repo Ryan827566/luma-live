@@ -26,7 +26,7 @@ enum class Page { Login, Register, Recovery, Profile, Security, Devices, Service
 enum class Action { None, Connect, Login, Register, RequestReset, Reset, Profile, Logout,
     Refresh, Validate, RequestEmail, VerifyEmail, RequestPhone, VerifyPhone, PhoneCode, PhoneLogin,
     Password, EnableMfa, DisableMfa, Sessions, Revoke, RevokeOthers, Events, Delete,
-    FindUser, SendFriendRequest, IncomingRequests, AcceptRequest, RejectRequest, Contacts, NextContacts, RemoveContact, OpenContactCall };
+    FindUser, SendFriendRequest, IncomingRequests, AcceptRequest, RejectRequest, Contacts, NextContacts, PreviousContacts, RemoveContact, OpenContactCall };
 using IncomingRequest = luma::client::account::IncomingFriendRequest;
 using IncomingRequests = std::vector<IncomingRequest>;
 struct ContactPage {
@@ -50,7 +50,8 @@ struct ContactPage {
             std::all_of(relationshipIds.begin(),relationshipIds.end(),[](auto id){return id>0;});
     }
 };
-bool IsContactAction(Action action){return action==Action::Contacts||action==Action::NextContacts;}
+bool IsContactPaging(Action action){return action==Action::NextContacts||action==Action::PreviousContacts;}
+bool IsContactAction(Action action){return action==Action::Contacts||IsContactPaging(action);}
 bool IsContactPageAction(Action action){
     return IsContactAction(action)||action==Action::RemoveContact||action==Action::OpenContactCall;
 }
@@ -62,7 +63,8 @@ bool IsLookupAction(Action action){
 constexpr int TabBase=2100, FieldBase=2120, LabelBase=2140, Primary=2160, Secondary=2161,
     Third=2162, Status=2163, Detail=2164, Mode=2165, Confirm=2166, Cancel=2167, Reveal=2168,
     RegisterLink=2170, RecoveryLink=2171, BackLink=2172, MethodLink=2173, MfaLink=2174, ResetCodeLink=2175, MoreLink=2176, Country=2177,
-    RequestPicker=2178, AcceptRequest=2179, RejectRequest=2180, ContactPicker=2181, RemoveContactButton=2182, ContactCallButton=2183;
+    RequestPicker=2178, AcceptRequest=2179, RejectRequest=2180, ContactPicker=2181, RemoveContactButton=2182, ContactCallButton=2183,
+    PreviousContactsButton=2184;
 std::wstring Wide(const std::string& text) {
     if(text.empty())return {};
     const int n=MultiByteToWideChar(CP_UTF8,0,text.data(),int(text.size()),nullptr,0);
@@ -135,6 +137,7 @@ const wchar_t* SuccessLabel(Action action) {
     case Action::RejectRequest:return UiLabel(L"已拒绝好友申请。",L"Friend request rejected.");
     case Action::Contacts:return UiLabel(L"已刷新联系人。",L"Contacts refreshed.");
     case Action::NextContacts:return UiLabel(L"已加载下一页。",L"Next page loaded.");
+    case Action::PreviousContacts:return UiLabel(L"已加载上一页。",L"Previous page loaded.");
     case Action::RemoveContact:return UiLabel(L"已解除好友关系。请刷新联系人。",L"Contact removed. Refresh to see your contacts.");
     case Action::IncomingRequests:return UiLabel(L"已刷新收到的好友申请。",L"Friend requests refreshed.");
     case Action::FindUser:return UiLabel(L"已找到用户。此查询不会添加联系人。",L"User found. This search does not add a contact.");
@@ -195,7 +198,7 @@ struct AccountPanel::Impl {
     std::array<HWND,6> fields{},labels{};std::array<bool,6> secrets{};
     HWND primary{},secondary{},third{},status{},detail{},mode{},confirm{},cancel{},reveal{},country{};
     HWND requestPicker{},acceptRequest{},rejectRequest{};
-    HWND contactPicker{},removeContact{},contactCall{};
+    HWND contactPicker{},removeContact{},contactCall{},previousContacts{};
     std::function<bool()> canOpenCall;
     std::function<bool(const std::string&,const std::string&,const std::string&)> prepareCall;
     std::vector<PhoneRegion> regions;
@@ -207,6 +210,8 @@ struct AccountPanel::Impl {
     std::optional<contracts::auth::PublicUserProfile> foundUser;
     std::optional<IncomingRequests> incomingRequests;
     ContactPage contacts;
+    // Only the after_id for pages 2 through the current page. Page 1 starts at "".
+    std::vector<std::string> contactPageStarts;
     int selectedRequest{-1},selectedContact{-1};
     std::string requestStatus;
     std::uint64_t lookupGeneration{};
@@ -264,17 +269,25 @@ struct AccountPanel::Impl {
         }
         SendMessageW(picker,CB_SETCURSEL,WPARAM(-1),0);
     }
+    bool CanPageContacts()const{
+        return IsContactsPage()&&IsAuthenticated()&&!state.profile.user_id.empty()&&
+            !contacts.legacyLimit&&contacts.number&&contacts.number-1==contactPageStarts.size();
+    }
     bool CanAdvanceContacts()const{
-        return IsContactsPage()&&IsAuthenticated()&&contacts.number&&contacts.hasMore&&
-            !contacts.legacyLimit&&!contacts.users.empty();
+        return CanPageContacts()&&contacts.hasMore&&!contacts.users.empty();
+    }
+    bool CanGoBackContacts()const{
+        // Concurrent removals can leave a valid last page with no rows.
+        return CanPageContacts()&&!contactPageStarts.empty();
     }
     bool CanSendRequest()const{
         return IsLookupPage()&&IsAuthenticated()&&foundUser&&requestStatus.empty()&&
             !state.profile.user_id.empty()&&foundUser->user_id!=state.profile.user_id&&
             foundUser->user_id==UiUtf8(Text(fields[0]).c_str());
     }
-    void ClearLookup(){
+    void ClearLookup(Action next=Action::None){
         ++lookupGeneration;foundUser.reset();requestStatus.clear();incomingRequests.reset();contacts={};
+        if(!IsContactPaging(next))contactPageStarts.clear();
         selectedRequest=selectedContact=-1;
         if(pending==Action::RemoveContact){
             pending=Action::None;
@@ -291,6 +304,7 @@ struct AccountPanel::Impl {
             for(auto h:{requestPicker,acceptRequest,rejectRequest})EnableWindow(h,FALSE);
         }
         if(secondary&&(second==Action::SendFriendRequest||second==Action::NextContacts))EnableWindow(secondary,FALSE);
+        if(previousContacts)EnableWindow(previousContacts,FALSE);
     }
     void HideLookup(){ClearLookup();if(detail&&IsSocialPage()){RefreshDetail();Notice(L"");}}
     void Close(){ClearLookup();if(window){DestroyWindow(window);window=nullptr;}worker.reset();}
@@ -316,7 +330,10 @@ struct AccountPanel::Impl {
         regions=DefaultRegions();for(const auto& region:regions)SendMessageW(country,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(region.label.c_str()));
         SendMessageW(country,CB_SETCURSEL,DefaultPhoneRegionIndex(regions),0);
         for(int i=0;i<6;++i){labels[i]=Make(LabelBase+i,L"STATIC",L"");fields[i]=Make(FieldBase+i,L"EDIT",L"",WS_TABSTOP|WS_BORDER|ES_AUTOHSCROLL);UiTheme::InstallEdit(fields[i]);SetWindowSubclass(fields[i],SubmitEdit,8,0);SendMessageW(fields[i],EM_SETLIMITTEXT,1024,0);}
-        reveal=Button(Reveal,UiLabel(L"显示密码",L"Show password"));primary=Button(Primary,L"");secondary=Button(Secondary,L"");third=Button(Third,L"");
+        reveal=Button(Reveal,UiLabel(L"显示密码",L"Show password"));primary=Button(Primary,L"");
+        // Keep Tab order Refresh, Previous, Next and isolate late clicks from profile actions.
+        previousContacts=Button(PreviousContactsButton,UiLabel(L"上一页",L"Previous page"));
+        secondary=Button(Secondary,L"");third=Button(Third,L"");
         requestPicker=Make(RequestPicker,L"COMBOBOX",L"",WS_TABSTOP|CBS_DROPDOWNLIST|CBS_OWNERDRAWFIXED|CBS_HASSTRINGS|WS_VSCROLL);
         UiTheme::InstallCombo(requestPicker);SetAccessibleName(requestPicker,UiLabel(L"选择一条好友申请",L"Select a friend request"));
         acceptRequest=Button(AcceptRequest,UiLabel(L"同意",L"Accept"));rejectRequest=Button(RejectRequest,UiLabel(L"拒绝",L"Reject"));
@@ -355,7 +372,7 @@ struct AccountPanel::Impl {
         for(auto tab:tabs)ShowWindow(tab,state.authenticated?SW_SHOW:SW_HIDE);
         for(auto link:links)ShowWindow(link,SW_HIDE);
         for(auto h:{requestPicker,acceptRequest,rejectRequest})ShowWindow(h,IsInboxPage()?SW_SHOW:SW_HIDE);
-        for(auto h:{contactPicker,contactCall,removeContact})ShowWindow(h,IsContactsPage()?SW_SHOW:SW_HIDE);
+        for(auto h:{previousContacts,contactPicker,contactCall,removeContact})ShowWindow(h,IsContactsPage()?SW_SHOW:SW_HIDE);
         ShowWindow(status,statusText.empty()?SW_HIDE:SW_SHOW);
         ShowWindow(detail,state.authenticated?SW_SHOW:SW_HIDE);
         auto setModes=[&](std::initializer_list<const wchar_t*> names){SendMessageW(mode,CB_RESETCONTENT,0,0);for(auto name:names)SendMessageW(mode,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(name));SendMessageW(mode,CB_SETCURSEL,section,0);ShowWindow(mode,SW_SHOW);};
@@ -439,7 +456,7 @@ struct AccountPanel::Impl {
         }else if(IsContactsPage()){
             if(!IsAuthenticated()||!contacts.number)text=UiLabel(L"点击刷新，查看你的联系人。",L"Refresh to see your contacts.");
             else if(contacts.users.empty())text=contacts.number==1?UiLabel(L"暂无联系人。",L"No contacts yet."):
-                UiLabel(L"没有更多联系人。刷新可返回第一页。",L"No more contacts. Refresh to return to the first page.");
+                UiLabel(L"本页暂无联系人。可返回上一页或刷新。",L"No contacts on this page. Go back one page or refresh.");
             else for(size_t i=0;i<contacts.users.size();++i)appendUser(contacts.users[i],contacts.InvitePrefix(i));
         }else if(state.authenticated){text=Wide(state.profile.display_name)+L"\r\n"+Wide(state.profile.email)+L"\r\n\r\n";
             if(page==Page::Profile&&!state.profile.user_id.empty())text+=std::wstring(UiLabel(L"用户 ID",L"User ID"))+L"\r\n"+Wide(state.profile.user_id)+L"\r\n\r\n";
@@ -510,11 +527,27 @@ struct AccountPanel::Impl {
         }
         const int actionY=y+8,half=(formWidth-8)/2;
         const bool stackButtons=(IsLookupPage()&&half<168)||(IsContactsPage()&&half<144);
-        Move(primary,formX,actionY,second==Action::None||stackButtons?formWidth:half,36);
-        if(stackButtons)Move(secondary,formX,actionY+44,formWidth,36);
-        else Move(secondary,formX+half+8,actionY,half,36);
-        Move(third,formX,actionY+44,half,30);
-        int statusY=actionY+(stackButtons?92:thirdAction==Action::None?48:88);
+        int statusY=actionY+48;
+        if(IsContactsPage()){
+            if(formWidth>=400){
+                const int pageWidth=(formWidth-16)*3/10;
+                Move(primary,formX,actionY,formWidth-2*pageWidth-16,36);
+                Move(previousContacts,formX+formWidth-2*pageWidth-8,actionY,pageWidth,36);
+                Move(secondary,formX+formWidth-pageWidth,actionY,pageWidth,36);
+            }else{
+                Move(primary,formX,actionY,formWidth,36);
+                Move(previousContacts,formX,actionY+44,half<120?formWidth:half,36);
+                if(half<120)Move(secondary,formX,actionY+88,formWidth,36);
+                else Move(secondary,formX+half+8,actionY+44,half,36);
+                statusY+=half<120?88:44;
+            }
+        }else{
+            Move(primary,formX,actionY,second==Action::None||stackButtons?formWidth:half,36);
+            if(stackButtons)Move(secondary,formX,actionY+44,formWidth,36);
+            else Move(secondary,formX+half+8,actionY,half,36);
+            Move(third,formX,actionY+44,half,30);
+            statusY=actionY+(stackButtons?92:thirdAction==Action::None?48:88);
+        }
         if(IsInboxPage()||IsContactsPage()){
             Move(labels[0],formX,statusY,formWidth,20);
             const auto picker=IsContactsPage()?contactPicker:requestPicker;
@@ -546,6 +579,7 @@ struct AccountPanel::Impl {
         // Quiet session checks must not disable the focused input or clear edits.
         for(auto f:fields)EnableWindow(f,!busy||validating);for(auto t:tabs)EnableWindow(t,!busy);
         for(auto h:{primary,third,mode,country,reveal,confirm,cancel})EnableWindow(h,!busy);
+        EnableWindow(previousContacts,!busy&&CanGoBackContacts());
         EnableWindow(secondary,!busy&&(second!=Action::SendFriendRequest||CanSendRequest())&&
             (second!=Action::NextContacts||CanAdvanceContacts()));
         EnableWindow(requestPicker,!busy&&IsInboxPage()&&IsAuthenticated()&&SendMessageW(requestPicker,CB_GETCOUNT,0,0)>0);
@@ -634,13 +668,20 @@ struct AccountPanel::Impl {
                 relationshipId=contacts.relationshipIds[selectedContact];
                 ClearLookup();RefreshDetail();
             }else{
-                // Carry only the validated boundary into this operation. Refresh always starts over.
+                // Drop the current rows and any pending removal before fetching fresh data.
+                // Moving forward again uses the latest page's boundary.
                 if(action==Action::NextContacts){
                     if(!CanAdvanceContacts())return;
-                    contactId=contacts.users.back().user_id;
-                    requestedPage=contacts.number+1;
+                    contactPageStarts.push_back(contacts.users.back().user_id);
+                }else if(action==Action::PreviousContacts){
+                    if(!CanGoBackContacts())return;
+                    contactPageStarts.pop_back();
                 }
-                ClearLookup();RefreshDetail();
+                if(IsContactPaging(action)){
+                    if(!contactPageStarts.empty())contactId=contactPageStarts.back();
+                    requestedPage=contactPageStarts.size()+1;
+                }
+                ClearLookup(action);RefreshDetail();
             }
         }
         if((action==Action::Delete||action==Action::Revoke||action==Action::RevokeOthers||action==Action::DisableMfa)&&!confirmed){
@@ -730,7 +771,7 @@ struct AccountPanel::Impl {
                 }
                 case Action::AcceptRequest:case Action::RejectRequest:
                     result=s.DecideFriendRequest(values[0],requestId,action==Action::AcceptRequest);break;
-                case Action::Contacts:case Action::NextContacts:{
+                case Action::Contacts:case Action::NextContacts:case Action::PreviousContacts:{
                     auto list=s.ListCallContacts(values[0]);result=std::move(list.result);
                     if(result.success)out.lookup.contacts={std::move(list.contacts),requestedPage,list.has_more,list.legacy_limit,std::move(list.relationship_ids),std::move(list.call_directions)};
                     break;
@@ -766,7 +807,11 @@ struct AccountPanel::Impl {
             }catch(...){s.Stop();out.result={false,"request failed"};}
             for(auto& value:values)if(!value.empty())SecureZeroMemory(value.data(),value.size());
             std::lock_guard lock(shared->mutex);shared->completed=std::move(out);
-        }).detach();}catch(...){busy=false;Notice(UiLabel(L"暂时无法启动请求，请重试。",L"Unable to start the request. Try again."),true);Enable();}
+        }).detach();}catch(...){
+            busy=false;
+            if(IsContactPageAction(action))HideLookup();
+            Notice(UiLabel(L"暂时无法启动请求，请重试。",L"Unable to start the request. Try again."),true);Enable();
+        }
     }
     void StartValidation(){
         if(busy||!state.authenticated)return;
@@ -806,7 +851,7 @@ struct AccountPanel::Impl {
     void Poll(){
         std::optional<Snapshot> completed;{std::lock_guard lock(worker->mutex);completed.swap(worker->completed);}
         if(!completed){
-            if(state.authenticated&&!IsAuthenticated()&&(foundUser||incomingRequests||contacts.number))HideLookup();
+            if(state.authenticated&&!IsAuthenticated()&&(foundUser||incomingRequests||contacts.number||!contactPageStarts.empty()))HideLookup();
             if(state.authenticated&&!busy&&(!IsAuthenticated()||GetTickCount64()>=nextValidationAt))StartValidation();return;
         }
         // Keep transient results outside the account snapshot. A quiet session check
@@ -992,6 +1037,11 @@ struct AccountPanel::Impl {
                 return 0;
             }
             if(HIWORD(w)!=BN_CLICKED)return 0;
+            if(id==PreviousContactsButton){
+                if(reinterpret_cast<HWND>(l)==previousContacts&&IsContactsPage()&&
+                   IsWindowVisible(previousContacts)&&IsWindowEnabled(previousContacts))Start(Action::PreviousContacts);
+                return 0;
+            }
             if(id==ContactCallButton){Start(Action::OpenContactCall);return 0;}
             if(id==RemoveContactButton){Start(Action::RemoveContact);return 0;}
             if(id==AcceptRequest||id==RejectRequest){Start(id==AcceptRequest?Action::AcceptRequest:Action::RejectRequest);return 0;}

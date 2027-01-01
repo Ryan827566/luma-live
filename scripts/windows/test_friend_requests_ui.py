@@ -25,6 +25,7 @@ PREFIX = 'Local\\LumaLive.FriendRequestsUI.'
 PERMIT = b'LumaLive friend requests UI 1\n'
 SENDER = ('friends.ui.sender', 'sender.friends@example.invalid', 'Public Sender')
 RECIPIENT = ('friends.ui.recipient', 'recipient.friends@example.invalid', 'Public Recipient')
+PAGER = ('friends.ui.previous', 'previous.friends@example.invalid', 'Public Pager')
 # register() in the shared lookup test uses this synthetic credential.
 PASSWORD = 'lookup UI fixture password'
 EXPECTED = (
@@ -52,10 +53,17 @@ EXPECTED = (
     'recipient_opens_same_room_distinct_alias', 'recipient_logout_clears_call',
     'removed_contact_cannot_reopen', 'new_relationship_has_no_old_invite',
     'new_invite_uses_fresh_room_and_alias', 'no_signaling_connection',
+    'previous_unloaded_and_layout', 'previous_first_page_blocked', 'previous_three_pages',
+    'previous_reloads_changed_page', 'previous_returns_to_first_and_forwards',
+    'previous_empty_tail_recovers', 'previous_error_clears_history',
+    'previous_refresh_and_navigation_reset', 'previous_late_click_ignored_in_profile',
+    'previous_logout_isolation',
 )
 
 
 def exercise(process, server, sender, recipient, report, stage, passed):
+    pager = None
+
     def find():
         assert process.poll() is None, 'Owned studio exited before login'
         found = []
@@ -88,7 +96,8 @@ def exercise(process, server, sender, recipient, report, stage, passed):
 
     request_list, accept, reject = 2178, 2179, 2180
     contact_list, remove, invite, confirm, cancel = 2181, 2182, 2183, 2166, 2167
-    controls = (2100, 2120, 2121, 2160, 2161, 2163, 2164, 2165, request_list, accept, reject,
+    previous = 2184
+    controls = (2100, 2120, 2121, 2160, 2161, 2162, previous, 2163, 2164, 2165, request_list, accept, reject,
                 contact_list, remove, invite, confirm, cancel)
     ui.wait(lambda: all(ui.owned(control(i)) for i in controls))
 
@@ -123,9 +132,10 @@ def exercise(process, server, sender, recipient, report, stage, passed):
         click(2100)
 
     def no_accounts():
-        values = (sender, recipient, *SENDER, *RECIPIENT, PASSWORD, 'Page User ', 'page-peer-', 'pageuser')
+        values = (sender, recipient, *SENDER, *RECIPIENT, *PAGER, PASSWORD, 'Page User ', 'page-peer-', 'pageuser')
         shown = read(2164) + read(2163) + read(request_list) + read(contact_list)
         assert not any(value in shown for value in values), 'Stale account information'
+        assert not pager or pager not in shown
         for picker in (request_list, contact_list):
             assert ui.message(control(picker), 0x146) == 0  # CB_GETCOUNT
         assert all(not visible(i) or not enabled(i) for i in (accept, reject, remove, invite))
@@ -138,6 +148,7 @@ def exercise(process, server, sender, recipient, report, stage, passed):
         done('signed out')
         ui.wait(lambda: not ui.u.IsWindowVisible(ui.u.GetDlgItem(window, 117)) and visible(2120))
         assert read(2100) == 'Sign in' and not visible(2164) and not visible(2161)
+        assert not visible(previous)
         # Windows protects password edits from cross-process WM_GETTEXT.
         # Verify only the identifier and public surfaces, never read password fields.
         assert not read(2120)
@@ -203,6 +214,8 @@ def exercise(process, server, sender, recipient, report, stage, passed):
     def contacts_cleared():
         assert visible(2160) and enabled(2160) and read(2160) == 'Refresh contacts'
         assert visible(2161) and not enabled(2161) and read(2161) == 'Next page'
+        assert not visible(2162)
+        assert visible(previous) and not enabled(previous) and read(previous) == 'Previous page'
         assert read(2164) == 'Refresh to see your contacts.'
         assert not any(visible(i) for i in (request_list, accept, reject))
         no_accounts()
@@ -219,6 +232,7 @@ def exercise(process, server, sender, recipient, report, stage, passed):
         click(2160)
         done('Contacts refreshed. Page 1.')
         assert visible(2164) and not enabled(2161)
+        assert visible(previous) and not enabled(previous)
         unselected_contacts(0 if peer is None else 1)
         if peer is None:
             assert 'No contacts yet.' in read(2164)
@@ -434,8 +448,7 @@ def exercise(process, server, sender, recipient, report, stage, passed):
     contacts_cleared()
     passed()
 
-    def check_page(number, expected_rows=rows):
-        notice = 'Contacts refreshed. Page 1.' if number == 1 else 'Next page loaded. Page 2.'
+    def check_page_content(number, expected_rows, notice):
         done(notice)
         assert visible(2163) and read(2163) == notice
         start = 100 * (number - 1)
@@ -443,8 +456,14 @@ def exercise(process, server, sender, recipient, report, stage, passed):
         unselected_contacts(len(page))
         expected = '\r\n\r\n'.join(name + '\r\nUser ID\r\n' + peer for peer, name in page)
         assert visible(2164) and read(2164) == expected, 'Contact page content or order mismatch'
-        assert visible(2161) and read(2161) == 'Next page' and enabled(2161) == (number == 1)
+        assert not visible(2162)
+        assert visible(previous) and read(previous) == 'Previous page' and enabled(previous) == (number > 1)
         report.setdefault('verified_page_sizes', []).append(len(page))
+
+    def check_page(number, expected_rows=rows):
+        notice = 'Contacts refreshed. Page 1.' if number == 1 else 'Next page loaded. Page 2.'
+        check_page_content(number, expected_rows, notice)
+        assert visible(2161) and read(2161) == 'Next page' and enabled(2161) == (number == 1)
 
     stage('first_page_exact_100')
     click(2160)
@@ -791,6 +810,175 @@ def exercise(process, server, sender, recipient, report, stage, passed):
         assert not wait_sockets([probe], [], [], .3)[0]
         passed()
 
+        def ignored_previous(source=previous, notification=0):
+            def snapshot():
+                return (read(2163), read(2164), read(contact_list), visible(confirm), visible(cancel),
+                        enabled(2161), enabled(previous), ui.message(control(contact_list), 0x147))
+
+            before = snapshot()
+            ui.message(panel, 0x111, (notification << 16) | previous, control(source) if source else 0)
+            assert enabled(2160) and snapshot() == before
+
+        def check_pager_page(number, expected_rows, *, back=False):
+            if back:
+                notice = f'Previous page loaded. Page {number}.'
+            else:
+                notice = 'Contacts refreshed. Page 1.' if number == 1 else f'Next page loaded. Page {number}.'
+            check_page_content(number, expected_rows, notice)
+            assert visible(2161) and read(2161) == 'Next page' and enabled(2161) == (number * 100 < len(expected_rows))
+
+        def paging_layout():
+            def bounds(handle):
+                result = ui.w.RECT()
+                assert ui.owned(handle) and ui.u.GetWindowRect(handle, ctypes.byref(result))
+                return result
+
+            outer = bounds(panel)
+            boxes = [bounds(control(i)) for i in (2160, previous, 2161, contact_list, invite, remove)]
+            for i, r in enumerate(boxes):
+                assert outer.left <= r.left < r.right <= outer.right
+                assert outer.top <= r.top < r.bottom <= outer.bottom
+                for other in boxes[:i]:
+                    assert (r.right <= other.left or other.right <= r.left or
+                            r.bottom <= other.top or other.bottom <= r.top)
+            assert boxes[1].right <= boxes[2].left or boxes[1].bottom <= boxes[2].top
+            if enabled(previous) and enabled(2161):
+                ui.u.GetNextDlgTabItem.argtypes = [ui.w.HWND, ui.w.HWND, ui.w.BOOL]
+                ui.u.GetNextDlgTabItem.restype = ui.w.HWND
+                for first, second in ((2160, previous), (previous, 2161)):
+                    assert ui.u.GetNextDlgTabItem(panel, control(first), False) == control(second)
+                    assert ui.u.GetNextDlgTabItem(panel, control(second), True) == control(first)
+
+        # Give this scenario its own account and rate-limit budget. Neither member
+        # of the original pair gains or loses any contacts in the three-page test.
+        stage('previous_unloaded_and_layout')
+        pager = ui.register(report['loopback_port'], *PAGER)
+        assert pager not in (sender, recipient)
+        storage('seed-previous-pages')
+        complete = [(f'page-peer-{i:03}', f'Page User {i:03}') for i in range(202)]
+        initial = complete[:150] + complete[151:]
+        login(PAGER, pager)
+        select(3)
+        contacts_cleared()
+        paging_layout()
+        ignored_previous()
+        passed()
+
+        stage('previous_first_page_blocked')
+        click(2160)
+        check_pager_page(1, initial)
+        start_removal(*initial[0])
+        ignored_previous()  # A disabled command must not dismiss a legitimate prompt.
+        assert visible(confirm) and visible(cancel)
+        click(cancel)
+        passed()
+
+        stage('previous_three_pages')
+        click(2161)
+        check_pager_page(2, initial)
+        paging_layout()
+        ignored_previous(notification=1)  # Not BN_CLICKED.
+        ignored_previous(source=2161)     # Wrong control.
+        ignored_previous(source=None)     # No button origin.
+        click(2161)
+        check_pager_page(3, initial)
+        passed()
+
+        stage('previous_reloads_changed_page')
+        start_removal(*initial[200])
+        storage('insert-previous-contact')  # The old second page is now out of date.
+        assert visible(previous) and enabled(previous)
+        ui.message(control(previous), 0xF5)  # BM_CLICK on the actual Previous button.
+        check_pager_page(2, complete, back=True)
+        stale_confirm_ignored()
+        passed()
+
+        stage('previous_returns_to_first_and_forwards')
+        start_removal(*complete[150], index=50)
+        click(previous)
+        check_pager_page(1, complete, back=True)
+        stale_confirm_ignored()
+        ignored_previous()
+        click(2161)
+        check_pager_page(2, complete)
+        click(2161)
+        check_pager_page(3, complete)
+        click(previous)
+        check_pager_page(2, complete, back=True)
+        passed()
+
+        stage('previous_empty_tail_recovers')
+        storage('empty-previous-tail')  # The two remaining peers disappear after page 2 was shown.
+        click(2161)
+        done('Next page loaded. Page 3.')
+        assert read(2164) == 'No contacts on this page. Go back one page or refresh.'
+        unselected_contacts(0)
+        assert not enabled(2161) and enabled(previous)
+        click(previous)
+        remaining_pages = complete[:200]
+        check_pager_page(2, remaining_pages, back=True)
+        passed()
+
+        stage('previous_error_clears_history')
+        start_removal(*remaining_pages[100])
+        storage('reject-storage')
+        try:
+            click(previous)
+            done('Could not load contacts. Try again later.')
+            contacts_cleared()
+            ignored_previous()
+            stale_confirm_ignored()
+        finally:
+            storage('accept-storage')
+        passed()
+
+        stage('previous_refresh_and_navigation_reset')
+        click(2160)
+        check_pager_page(1, remaining_pages)
+        click(2161)
+        check_pager_page(2, remaining_pages)
+        click(2160)
+        check_pager_page(1, remaining_pages)
+        ignored_previous()
+        click(2161)
+        check_pager_page(2, remaining_pages)
+        leave_and_return()
+        contacts_cleared()
+        ignored_previous()
+        passed()
+
+        stage('previous_late_click_ignored_in_profile')
+        click(2160)
+        check_pager_page(1, remaining_pages)
+        click(2161)
+        check_pager_page(2, remaining_pages)
+        old_button = control(previous)
+        select(0)
+        assert not visible(previous) and visible(2162) and read(2162) == 'Delete account'
+        assert not visible(confirm) and not visible(cancel)
+        before = read(2163), read(2164)
+        # Deliver only the old pagination notification, never a profile action.
+        ui.message(panel, 0x111, previous, old_button)
+        assert not visible(confirm) and not visible(cancel) and enabled(2165)
+        assert (read(2163), read(2164)) == before
+        select(3)
+        contacts_cleared()
+        passed()
+
+        stage('previous_logout_isolation')
+        click(2160)
+        check_pager_page(1, remaining_pages)
+        click(2161)
+        check_pager_page(2, remaining_pages)
+        logout()
+        login(RECIPIENT, recipient)
+        select(3)
+        contacts_cleared()
+        ignored_previous()
+        logout()
+        assert not wait_sockets([probe], [], [], .3)[0]
+        passed()
+
     assert ui.owned(window) and ui.u.PostMessageW(window, 0x10, 0, 0)
     assert process.wait(timeout=8) == 0
     report['studio_closed'] = True
@@ -836,7 +1024,7 @@ def driver(binary, work, job_name):
         with socket.socket() as reservation:
             reservation.bind(('127.0.0.1', 0))
             port = reservation.getsockname()[1]
-        fixture_env = dict(env, LUMALIVE_TEST_PAGING='1')
+        fixture_env = dict(env, LUMALIVE_TEST_PAGING='1', LUMALIVE_TEST_PREVIOUS_PAGE='1')
         server = subprocess.Popen([str(fixture), str(port)], cwd=ROOT, env=fixture_env, stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                   text=True, creationflags=subprocess.CREATE_NO_WINDOW)

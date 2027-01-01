@@ -42,7 +42,9 @@ public:
     shared::contracts::Result Open()override{
         auto result=delegate->Open();
         if(!result.IsOk()||!PagingEnabled())return result;
-        for(int i=0;i<=100;++i){
+        // AuthService loads its public directory once, before accepting sign-ins.
+        const int last=PagingEnabled("LUMALIVE_TEST_PREVIOUS_PAGE")?201:100;
+        for(int i=0;i<=last;++i){
             const auto suffix=std::to_string(1000+i).substr(1);
             AuthUserRecord user{};
             user.id="page-peer-"+suffix;
@@ -53,28 +55,54 @@ public:
         }
         return result;
     }
-    static bool PagingEnabled(){
+    static bool PagingEnabled(const char* flag="LUMALIVE_TEST_PAGING"){
         char value[3]{};
         std::size_t length{};
-        return getenv_s(&length,value,sizeof(value),"LUMALIVE_TEST_PAGING")==0&&
+        return getenv_s(&length,value,sizeof(value),flag)==0&&
             length==2&&value[0]=='1';
     }
     bool SeedContacts(const std::string& id){
         if(!PagingEnabled()||id.empty())return false;
-        for(int i=0;i<=100;++i){
-            const auto peer="page-peer-"+std::to_string(1000+i).substr(1);
-            FriendRequestOutcome sent{};
-            FriendDecisionOutcome decided{};
-            std::vector<FriendRequestRecord> pending;
-            if(!delegate->SendFriendRequest({id,peer,1},sent).IsOk()||
-               sent!=FriendRequestOutcome::Created||
-               !delegate->ListIncomingFriendRequests(peer,pending).IsOk()||
-               pending.size()!=1||pending[0].sender_id!=id||
-               !delegate->DecideFriendRequest(peer,id,pending[0].request_id,true,decided).IsOk()||
-               decided!=FriendDecisionOutcome::Accepted)return false;
-        }
+        for(int i=0;i<=100;++i)if(!SeedContact(id,i))return false;
         return true;
     }
+    bool PreviousPageContacts(std::string_view command){
+        if(!PagingEnabled()||!PagingEnabled("LUMALIVE_TEST_PREVIOUS_PAGE"))return false;
+        // Scope these pipe commands to the separate synthetic pagination account.
+        const auto id=mailbox->Command("user-id previous.friends@example.invalid");
+        if(id=="MISSING"||id.empty())return false;
+        if(command=="insert-previous-contact")return SeedContact(id,150);
+        if(command=="empty-previous-tail"){
+            std::vector<std::string> peers;
+            std::vector<std::int64_t> keys;
+            bool more{};
+            if(!delegate->ListContactPage(id,"page-peer-199",peers,more,&keys).IsOk()||
+               more||peers.size()!=2||keys.size()!=2||
+               peers[0]!="page-peer-200"||peers[1]!="page-peer-201")return false;
+            for(std::size_t i=0;i<peers.size();++i){
+                bool removed{};
+                if(!delegate->RemoveContact(id,peers[i],keys[i],removed).IsOk()||!removed)return false;
+            }
+            return true;
+        }
+        if(command!="seed-previous-pages")return false;
+        for(int i=0;i<=201;++i)if(i!=150&&!SeedContact(id,i))return false;
+        return true;
+    }
+private:
+    bool SeedContact(const std::string& id,int i){
+        const auto peer="page-peer-"+std::to_string(1000+i).substr(1);
+        FriendRequestOutcome sent{};
+        FriendDecisionOutcome decided{};
+        std::vector<FriendRequestRecord> pending;
+        return delegate->SendFriendRequest({id,peer,1},sent).IsOk()&&
+               sent==FriendRequestOutcome::Created&&
+               delegate->ListIncomingFriendRequests(peer,pending).IsOk()&&
+               pending.size()==1&&pending[0].sender_id==id&&
+               delegate->DecideFriendRequest(peer,id,pending[0].request_id,true,decided).IsOk()&&
+               decided==FriendDecisionOutcome::Accepted;
+    }
+public:
     void Close()noexcept override{delegate->Close();}
     shared::contracts::Result LoadUsers(std::vector<AuthUserRecord>& rows)override{return delegate->LoadUsers(rows);}
     shared::contracts::Result UpsertUser(const AuthUserRecord& row)override{
@@ -163,6 +191,8 @@ int main(int argc,char** argv){
         constexpr std::string_view prefix="seed-contacts ";
         if(line.starts_with(prefix))
             std::cout<<(fixture->SeedContacts(line.substr(prefix.size()))?"OK":"FAILED")<<std::endl;
+        else if(line=="seed-previous-pages"||line=="insert-previous-contact"||line=="empty-previous-tail")
+            std::cout<<(fixture->PreviousPageContacts(line)?"OK":"FAILED")<<std::endl;
         else std::cout<<mailbox->Command(line)<<std::endl;
     }
     server->Stop();return 0;
